@@ -4,7 +4,7 @@ All notable changes to RigSignal will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] — unreleased (date set at the release window)
 
 #### Breaking changes
 
@@ -15,7 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   sequence of 250 ms timings yields zero stutters and records each timing in
   the new over-cutoff count. Per-tick and session stutter totals can change.
   Separate MangoHud baselines by agent version when trending or alerting.
-  The proposed agent release is **0.4.0**.
+  This rule ships in agent **0.4.0**.
 
 #### Fixed
 
