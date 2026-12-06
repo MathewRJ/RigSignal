@@ -456,6 +456,18 @@
                 "ended": {
                   "type": "boolean"
                 },
+                "frametime_over_cutoff_count": {
+                  "meta": {},
+                  "time_series_metric": "gauge",
+                  "type": "long"
+                },
+                "frametime_over_cutoff_max_ms": {
+                  "meta": {
+                    "unit": "ms"
+                  },
+                  "time_series_metric": "gauge",
+                  "type": "double"
+                },
                 "low_1pct_fps": {
                   "meta": {},
                   "time_series_metric": "gauge",

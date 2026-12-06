@@ -6,7 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+#### Breaking changes
+
+- **Linux MangoHud stutter counts include long samples.** A sample counts
+  when it exceeds twice the mean of all eligible timings in its tick. The old
+  rule excluded timings above 200 ms from both the mean and the comparison.
+  Three 16.67 ms samples plus a 250 ms pause now yield one stutter. A steady
+  sequence of 250 ms timings yields zero stutters and records each timing in
+  the new over-cutoff count. Per-tick and session stutter totals can change.
+  Separate MangoHud baselines by agent version when trending or alerting.
+  The proposed agent release is **0.4.0**.
+
 #### Fixed
+
+- The MangoHud CSV reader waits for a split row's newline. It can finalize an
+  unterminated last row when the log switches or after ten seconds without
+  growth.
 
 - **A transient Elasticsearch outage no longer becomes a crash loop.** The
   agent's startup preflight used to abort the process when the endpoint was
@@ -23,6 +38,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   that is not installed.
 
 #### Added
+
+- MangoHud frame ticks report how many timing samples were observed, the
+  cutoff in milliseconds, how many exceeded it and their maximum when any
+  did. Session summaries preserve the sum of those counts and the largest
+  reported duration. See the [metrics reference](docs/metrics-reference.md).
 
 - **Elasticsearch delivery health is visible without reading the journal.**
   Every delivery-health line carries an `ES_DELIVERY` marker; a failing endpoint

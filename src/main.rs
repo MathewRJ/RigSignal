@@ -641,6 +641,8 @@ struct SessionAccumulators {
     fps_samples: Vec<f64>,
     frametime_samples: Vec<f64>,
     stutter_total: i64,
+    frametime_over_cutoff_count: Option<u64>,
+    frametime_over_cutoff_max_ms: Option<f64>,
     peak_gpu_temp: Option<f64>,
     peak_cpu_temp: Option<f64>,
     peak_gpu_power: Option<f64>,
@@ -655,6 +657,8 @@ impl SessionAccumulators {
             fps_samples: Vec::new(),
             frametime_samples: Vec::new(),
             stutter_total: 0,
+            frametime_over_cutoff_count: None,
+            frametime_over_cutoff_max_ms: None,
             peak_gpu_temp: None,
             peak_cpu_temp: None,
             peak_gpu_power: None,
@@ -699,6 +703,21 @@ impl SessionAccumulators {
                 }
                 if let Some(sc) = fps.get("stutter_count").and_then(|v| v.as_i64()) {
                     self.stutter_total += sc;
+                }
+                if let Some(count) = fps
+                    .get("frametime_over_cutoff_count")
+                    .and_then(Value::as_u64)
+                {
+                    *self.frametime_over_cutoff_count.get_or_insert(0) += count;
+                }
+                if let Some(max_ms) = fps
+                    .get("frametime_over_cutoff_max_ms")
+                    .and_then(Value::as_f64)
+                {
+                    self.frametime_over_cutoff_max_ms = Some(
+                        self.frametime_over_cutoff_max_ms
+                            .map_or(max_ms, |prev| prev.max(max_ms)),
+                    );
                 }
                 if let Some(ft) = fps.get("frametime_ms").and_then(|v| v.as_f64()) {
                     self.frametime_samples.push(ft);
@@ -753,6 +772,13 @@ fn build_summary_doc(
         Value::from(acc.fps_samples.len() as i64),
     );
     summary.insert("stutter_count".to_string(), Value::from(acc.stutter_total));
+
+    if let Some(count) = acc.frametime_over_cutoff_count {
+        summary.insert("frametime_over_cutoff_count".into(), Value::from(count));
+    }
+    if let Some(max_ms) = acc.frametime_over_cutoff_max_ms {
+        summary.insert("frametime_over_cutoff_max_ms".into(), Value::from(max_ms));
+    }
 
     if !acc.fps_samples.is_empty() {
         let mut sorted = acc.fps_samples.clone();
@@ -3408,6 +3434,41 @@ mod tests {
         std::env::set_var("RIGSIGNAL_LOG", "error");
         assert_eq!(resolve_log_filter(false, None), "error");
         std::env::remove_var("RIGSIGNAL_LOG");
+    }
+
+    #[test]
+    fn summary_preserves_over_cutoff_coverage_and_peak() {
+        let session = session::SessionManager::new();
+        let mut acc = SessionAccumulators::new();
+        let summary = |acc: &SessionAccumulators| {
+            build_summary_doc(&session, &json!({}), "test-host", 10, acc, None)
+        };
+
+        // Older agents and other collectors omit MangoHud's measured fields.
+        let other_source = json!({"rigsignal": {"fps": {"stutter_count": 1}}});
+        acc.update(std::slice::from_ref(&other_source));
+        let doc = summary(&acc);
+        let fields = &doc["rigsignal"]["summary"];
+        assert!(fields.get("frametime_over_cutoff_count").is_none());
+        assert!(fields.get("frametime_over_cutoff_max_ms").is_none());
+
+        acc.update(&[json!({"rigsignal": {"fps": {"frametime_over_cutoff_count": 0}}})]);
+        let doc = summary(&acc);
+        let fields = &doc["rigsignal"]["summary"];
+        assert_eq!(fields["frametime_over_cutoff_count"], 0);
+        assert!(fields.get("frametime_over_cutoff_max_ms").is_none());
+
+        for (count, max_ms) in [(1, 200.125), (2, 510.012345), (1, 250.5)] {
+            acc.update(&[json!({"rigsignal": {"fps": {
+                "frametime_over_cutoff_count": count,
+                "frametime_over_cutoff_max_ms": max_ms
+            }}})]);
+        }
+        acc.update(&[other_source]);
+        let doc = summary(&acc);
+        let fields = &doc["rigsignal"]["summary"];
+        assert_eq!(fields["frametime_over_cutoff_count"], 4);
+        assert_eq!(fields["frametime_over_cutoff_max_ms"], 510.012345);
     }
 
     #[test]

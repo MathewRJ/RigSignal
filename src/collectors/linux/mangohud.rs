@@ -1,5 +1,4 @@
-/// MangoHud frame timing collector — mirrors
-/// collector/rigsignal/collectors/frame/mangohud.py exactly.
+/// MangoHud CSV frame timing collector.
 ///
 /// Watches the most recently modified CSV in ~/.local/share/MangoHud (or
 /// /tmp/MangoHud fallback). Reads new lines incrementally on every tick
@@ -15,7 +14,14 @@
 ///   low_01pct          i64  — 0.1% low fps
 ///   frametime_ms       f64  — mean frametime in ms, 3 dp (when ft data available)
 ///   frametime_variance f64  — frametime variance, 3 dp (when ft data available)
-///   stutter_count      i64  — frames with ft > 2×avg_ft; always present (0 default)
+///   stutter_count      i64  — eligible samples over twice their unfiltered tick mean
+///
+/// The following per-tick observations use finite, positive logged frametimes
+/// from rows with finite FPS >= 1. They cannot account for stalls with no row.
+///   frametime_sample_count        i64 — eligible samples; absent when none
+///   frametime_cutoff_ms           f64 — threshold used for this tick
+///   frametime_over_cutoff_count    i64 — eligible samples strictly above 200 ms
+///   frametime_over_cutoff_max_ms   f64 — largest such sample; absent when none
 use crate::collectors::Collector;
 use anyhow::Result;
 use serde_json::Value;
@@ -28,7 +34,8 @@ use std::time::{Instant, SystemTime};
 const LOG_DIR_PRIMARY: &str = ".local/share/MangoHud";
 const LOG_DIR_FALLBACK: &str = "/tmp/MangoHud";
 const CHECK_INTERVAL_SECS: f64 = 5.0;
-const STALE_SECS: f64 = 10.0; // defined but matches Python _STALE_SECS
+const FRAMETIME_CUTOFF_MS: f64 = 200.0;
+const STALE_SECS: u64 = 10;
 
 // ── Log file discovery ────────────────────────────────────────────────────────
 
@@ -86,11 +93,15 @@ pub struct MangoHudCollector {
     log_dir: PathBuf,
     log_path: Option<PathBuf>,
     file_pos: u64,
+    tail: Vec<u8>,
     fps_col: Option<usize>,
     ft_col: Option<usize>,
     header_done: bool,
     last_check: Option<Instant>,
-    last_mtime: Option<SystemTime>,
+    file_id: Option<(u64, u64)>,
+    observed_size: u64,
+    last_growth: Instant,
+    skip_flushed_suffix: bool,
 }
 
 impl MangoHudCollector {
@@ -104,11 +115,15 @@ impl MangoHudCollector {
             log_dir,
             log_path: None,
             file_pos: 0,
+            tail: Vec::new(),
             fps_col: None,
             ft_col: None,
             header_done: false,
             last_check: None,
-            last_mtime: None,
+            file_id: None,
+            observed_size: 0,
+            last_growth: Instant::now(),
+            skip_flushed_suffix: false,
         }
     }
 
@@ -116,77 +131,110 @@ impl MangoHudCollector {
         self.game_pid = pid;
     }
 
-    /// Check every 5 s for a newer CSV log file; reset state when switching.
-    fn maybe_switch_log(&mut self) {
-        let now = Instant::now();
-        if let Some(last) = self.last_check {
-            if now.duration_since(last).as_secs_f64() < CHECK_INTERVAL_SECS {
-                return;
-            }
-        }
-        self.last_check = Some(now);
-
-        let latest = latest_log(&self.log_dir);
-        if latest != self.log_path {
-            self.log_path = latest;
-            self.file_pos = 0;
-            self.fps_col = None;
-            self.ft_col = None;
-            self.header_done = false;
-            self.last_mtime = None;
-        }
+    fn reset_reader(&mut self) {
+        self.file_id = None;
+        self.observed_size = 0;
+        self.file_pos = 0;
+        self.tail.clear();
+        self.fps_col = None;
+        self.ft_col = None;
+        self.header_done = false;
+        self.last_growth = Instant::now();
+        self.skip_flushed_suffix = false;
     }
 
-    /// Read new CSV rows since the last file offset. Returns raw string rows.
-    fn read_new_rows(&mut self) -> Vec<Vec<String>> {
-        let path = match &self.log_path {
-            Some(p) => p.clone(),
-            _ => return vec![],
+    /// Consume complete lines plus, when requested, the final unterminated row.
+    /// The cursor tracks consumed bytes. Partial bytes remain available across
+    /// polls even when the producer renames, unlinks or truncates the file.
+    fn consume_chunk(&mut self, mut added: Vec<u8>, finalize: bool) -> Vec<u8> {
+        let end = if finalize {
+            added.len()
+        } else if let Some(i) = added.iter().rposition(|&b| b == b'\n') {
+            i + 1
+        } else {
+            self.tail.append(&mut added);
+            return vec![];
         };
+        let next_tail = added.split_off(end);
+        let mut complete = std::mem::replace(&mut self.tail, next_tail);
+        complete.append(&mut added);
+        self.file_pos += complete.len() as u64;
 
-        // Discovery is ranking only: do not trust the path's pre-open
-        // metadata. O_NOFOLLOW rejects a replacement symlink, O_NONBLOCK
-        // prevents a replacement FIFO from parking collection, and the fd is
-        // validated below before it is read.
-        let chunk = match OpenOptions::new()
+        if !complete.is_empty() {
+            // A writer may append more bytes after the stale flush. Discard its
+            // suffix through the newline so it cannot produce a second sample.
+            let skipping = self.skip_flushed_suffix;
+            self.skip_flushed_suffix = complete.last() != Some(&b'\n');
+            if skipping {
+                let start = complete
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(complete.len(), |i| i + 1);
+                complete.drain(..start);
+            }
+        }
+        complete
+    }
+
+    fn read_chunk(&mut self, rotating: bool) -> Vec<u8> {
+        let Some(path) = &self.log_path else {
+            return vec![];
+        };
+        // Open first and validate the descriptor. Discovery metadata only ranks
+        // candidates. A replacement symlink or FIFO is never followed or read.
+        let opened = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(&path)
-        {
-            Err(_) => return vec![],
-            Ok(mut f) => {
-                let metadata = match f.metadata() {
-                    Ok(metadata)
-                        if metadata.file_type().is_file()
-                            && metadata.uid() == unsafe { libc::geteuid() } =>
-                    {
-                        metadata
-                    }
-                    _ => return vec![],
-                };
-                // The metadata that controls the read comes from the opened
-                // descriptor, not from the pathname inspected during ranking.
-                let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                if Some(mtime) == self.last_mtime && self.file_pos >= metadata.len() {
-                    return vec![];
-                }
-                self.last_mtime = Some(mtime);
-                if f.seek(SeekFrom::Start(self.file_pos)).is_err() {
-                    return vec![];
-                }
-                let mut buf = String::new();
-                let _ = f.read_to_string(&mut buf);
-                // Advance stored offset by bytes read (seek back to get position).
-                if let Ok(pos) = f.seek(SeekFrom::Current(0)) {
-                    self.file_pos = pos;
-                }
-                buf
-            }
+            .open(path);
+        let Some((mut f, metadata)) = opened.ok().and_then(|f| {
+            let metadata = f.metadata().ok()?;
+            (metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() })
+                .then_some((f, metadata))
+        }) else {
+            return if rotating {
+                self.consume_chunk(Vec::new(), true)
+            } else {
+                vec![]
+            };
         };
+        let file_id = (metadata.dev(), metadata.ino());
+        let size = metadata.len();
+        if self.file_id != Some(file_id) || size < self.observed_size {
+            if self.file_id.is_some() && (rotating || !self.tail.is_empty()) {
+                // Score the held bytes under their old column layout. Mark the
+                // next read for reset even if a truncated file regrows meanwhile.
+                self.file_id = None;
+                return self.consume_chunk(Vec::new(), true);
+            }
+            self.reset_reader();
+            self.file_id = Some(file_id);
+        }
+        if size != self.observed_size {
+            self.last_growth = Instant::now();
+            self.observed_size = size;
+        }
+        let offset = self.file_pos + self.tail.len() as u64;
+        let mut added = Vec::new();
+        if offset < size
+            && (f.seek(SeekFrom::Start(offset)).is_err()
+                || f.take(size - offset).read_to_end(&mut added).is_err())
+        {
+            return vec![];
+        }
+        // Only the observed snapshot belongs to this tick. Look for its last
+        // newline in the newly read bytes, never by rescanning the held prefix.
+        let finalize = rotating || self.last_growth.elapsed().as_secs() >= STALE_SECS;
+        self.consume_chunk(added, finalize)
+    }
 
+    fn read_new_rows(&mut self, rotating: bool) -> Vec<Vec<String>> {
+        let chunk = self.read_chunk(rotating);
         let mut rows: Vec<Vec<String>> = Vec::new();
 
-        for line in chunk.lines() {
+        for line in chunk
+            .split(|&b| b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+        {
             // Parse CSV row (MangoHud uses plain commas, no quoting needed).
             let row: Vec<String> = line.split(',').map(|s| s.trim().to_string()).collect();
             if row.is_empty() || row.iter().all(|s| s.is_empty()) {
@@ -212,21 +260,9 @@ impl MangoHudCollector {
 
         rows
     }
-}
 
-impl Collector for MangoHudCollector {
-    fn dataset(&self) -> &'static str {
-        "rigsignal.frame"
-    }
-
-    fn set_game_pid(&mut self, pid: Option<u32>) {
-        self.game_pid = pid;
-    }
-
-    fn collect(&mut self) -> Result<Option<Value>> {
-        self.maybe_switch_log();
-        let rows = self.read_new_rows();
-
+    fn collect_log(&mut self, rotating: bool) -> Result<Option<Value>> {
+        let rows = self.read_new_rows(rotating);
         let fps_col = match self.fps_col {
             Some(c) => c,
             None => return Ok(None),
@@ -237,6 +273,9 @@ impl Collector for MangoHudCollector {
 
         let mut fps_values: Vec<f64> = Vec::new();
         let mut ft_values: Vec<f64> = Vec::new();
+        let mut eligible_times = Vec::new();
+        let mut over_cutoff_count = 0_i64;
+        let mut over_cutoff_max = 0.0_f64;
 
         for row in &rows {
             let fps_v = match row.get(fps_col).and_then(|s| s.parse::<f64>().ok()) {
@@ -249,12 +288,26 @@ impl Collector for MangoHudCollector {
             }
             fps_values.push(fps_v);
 
-            // Cap frametime at 200ms — loading screen pauses corrupt the histogram.
-            if let Some(ft_col) = self.ft_col {
-                if let Some(ft_v) = row.get(ft_col).and_then(|s| s.parse::<f64>().ok()) {
-                    if ft_v > 0.0 && ft_v <= 200.0 {
-                        ft_values.push(ft_v);
-                    }
+            let Some(ft_v) = self
+                .ft_col
+                .and_then(|col| row.get(col))
+                .and_then(|s| s.parse::<f64>().ok())
+            else {
+                continue;
+            };
+            if !ft_v.is_finite() || ft_v <= 0.0 {
+                continue;
+            }
+
+            // Keep the historical cutoff for the displayed mean and variance.
+            if ft_v <= FRAMETIME_CUTOFF_MS {
+                ft_values.push(ft_v);
+            }
+            if fps_v.is_finite() {
+                eligible_times.push(ft_v);
+                if ft_v > FRAMETIME_CUTOFF_MS {
+                    over_cutoff_count += 1;
+                    over_cutoff_max = over_cutoff_max.max(ft_v);
                 }
             }
         }
@@ -278,22 +331,91 @@ impl Collector for MangoHudCollector {
         fps_map.insert("low_1pct".to_string(), Value::from(low_1pct));
         fps_map.insert("low_01pct".to_string(), Value::from(low_01pct));
 
-        let stutter_count: i64;
+        if !eligible_times.is_empty() {
+            fps_map.insert(
+                "frametime_cutoff_ms".into(),
+                Value::from(FRAMETIME_CUTOFF_MS),
+            );
+            fps_map.insert(
+                "frametime_sample_count".into(),
+                Value::from(eligible_times.len()),
+            );
+            fps_map.insert(
+                "frametime_over_cutoff_count".into(),
+                Value::from(over_cutoff_count),
+            );
+        }
+        if over_cutoff_count > 0 {
+            fps_map.insert(
+                "frametime_over_cutoff_max_ms".into(),
+                Value::from(over_cutoff_max),
+            );
+        }
+
         if !ft_values.is_empty() {
             let avg_ft =
                 (ft_values.iter().sum::<f64>() / ft_values.len() as f64 * 1000.0).round() / 1000.0;
             let variance = ft_values.iter().map(|&x| (x - avg_ft).powi(2)).sum::<f64>()
                 / ft_values.len() as f64;
             let variance = (variance * 1000.0).round() / 1000.0;
-            stutter_count = ft_values.iter().filter(|&&ft| ft > 2.0 * avg_ft).count() as i64;
             fps_map.insert("frametime_ms".to_string(), Value::from(avg_ft));
             fps_map.insert("frametime_variance".to_string(), Value::from(variance));
-        } else {
-            stutter_count = 0;
         }
+        let stutter_count = if eligible_times.is_empty() {
+            0
+        } else {
+            let sum = eligible_times.iter().sum::<f64>();
+            let n = eligible_times.len() as f64;
+            let mean = if sum.is_finite() {
+                sum / n
+            } else {
+                eligible_times.iter().map(|ft| ft / n).sum()
+            };
+            eligible_times.iter().filter(|&&ft| ft > 2.0 * mean).count()
+        };
         fps_map.insert("stutter_count".to_string(), Value::from(stutter_count));
 
         Ok(Some(serde_json::json!({ "rigsignal": { "fps": fps_map } })))
+    }
+}
+
+impl Collector for MangoHudCollector {
+    fn dataset(&self) -> &'static str {
+        "rigsignal.frame"
+    }
+
+    fn set_game_pid(&mut self, pid: Option<u32>) {
+        self.game_pid = pid;
+    }
+
+    fn collect(&mut self) -> Result<Option<Value>> {
+        let now = Instant::now();
+        if self
+            .last_check
+            .is_none_or(|last| now.duration_since(last).as_secs_f64() >= CHECK_INTERVAL_SECS)
+        {
+            self.last_check = Some(now);
+            let latest = latest_log(&self.log_dir);
+            if latest != self.log_path {
+                // Report the old log's final tick under its own column layout.
+                let next_id = latest
+                    .as_ref()
+                    .and_then(|path| std::fs::symlink_metadata(path).ok())
+                    .map(|m| (m.dev(), m.ino()));
+                if self.file_id.is_some() && next_id == self.file_id {
+                    // Renaming the same file does not create a new generation.
+                    self.log_path = latest;
+                    return self.collect_log(false);
+                }
+                let last_tick = self.collect_log(true)?;
+                self.reset_reader();
+                self.log_path = latest;
+                if last_tick.is_some() {
+                    return Ok(last_tick);
+                }
+            }
+        }
+        self.collect_log(false)
     }
 }
 
@@ -328,6 +450,271 @@ mod tests {
     }
 
     #[test]
+    fn frametime_observations_count_logged_rows_per_tick() {
+        let dir = temp_log_dir();
+        let mut log = std::fs::File::create(dir.join("frame.csv")).unwrap();
+        log.write_all(
+            b"os,cpu\nLinux,test\nfps,frametime\n60,16\n1,200\n2,350\n60,800\n2,300\n0.5,1200\n",
+        )
+        .unwrap();
+        let mut collector = MangoHudCollector::with_log_dir(None, dir.clone());
+        let tick = collector.collect().unwrap().unwrap();
+        assert_eq!(
+            tick["rigsignal"]["fps"],
+            serde_json::json!({
+                "current": 2, "avg_1s": 25.0, "low_1pct": 1, "low_01pct": 1,
+                "frametime_ms": 108.0, "frametime_variance": 8464.0, "stutter_count": 1,
+                "frametime_cutoff_ms": 200.0, "frametime_sample_count": 5, "frametime_over_cutoff_count": 3,
+                "frametime_over_cutoff_max_ms": 800.0
+            })
+        );
+        assert!(collector.collect().unwrap().is_none());
+
+        // Entire tick above the cutoff: keep FPS, omit legacy mean/variance.
+        log.write_all(b"1,300.125\n2,250\n").unwrap();
+        let tick = collector.collect().unwrap().unwrap();
+        assert_eq!(
+            tick["rigsignal"]["fps"],
+            serde_json::json!({
+                "current": 2, "avg_1s": 1.5, "low_1pct": 1, "low_01pct": 1,
+                "stutter_count": 0, "frametime_cutoff_ms": 200.0, "frametime_sample_count": 2,
+                "frametime_over_cutoff_count": 2, "frametime_over_cutoff_max_ms": 300.125
+            })
+        );
+
+        // Exactly 200 ms is eligible and remains in the legacy aggregates.
+        log.write_all(b"5,200\n").unwrap();
+        let tick = collector.collect().unwrap().unwrap();
+        assert_eq!(
+            tick["rigsignal"]["fps"],
+            serde_json::json!({
+                "current": 5, "avg_1s": 5.0, "low_1pct": 5, "low_01pct": 5,
+                "frametime_ms": 200.0, "frametime_variance": 0.0, "stutter_count": 0,
+                "frametime_cutoff_ms": 200.0, "frametime_sample_count": 1, "frametime_over_cutoff_count": 0
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn frametime_observations_require_positive_finite_time_and_finite_eligible_fps() {
+        let dir = temp_log_dir();
+        let mut log = std::fs::File::create(dir.join("frame.csv")).unwrap();
+        log.write_all(b"fps,frametime\n0.5,1000\ninvalid,900\n")
+            .unwrap();
+        let mut collector = MangoHudCollector::with_log_dir(None, dir.clone());
+        assert!(collector.collect().unwrap().is_none());
+
+        log.write_all(b"60,0\n60,-5\n60,inf\n60,NaN\n60,invalid\n60\n")
+            .unwrap();
+        let tick = collector.collect().unwrap().unwrap();
+        assert_eq!(
+            tick["rigsignal"]["fps"],
+            serde_json::json!({
+                "current": 60, "avg_1s": 60.0, "low_1pct": 60, "low_01pct": 60,
+                "stutter_count": 0
+            })
+        );
+
+        // Legacy FPS parsing admits NaN and +inf. The new observations exclude both.
+        log.write_all(b"NaN,16\ninf,800\n-inf,900\n60,32\n")
+            .unwrap();
+        let tick = collector.collect().unwrap().unwrap();
+        let fps = &tick["rigsignal"]["fps"];
+        assert_eq!(fps["frametime_ms"], 24.0);
+        assert_eq!(fps["frametime_sample_count"], 1);
+        assert_eq!(fps["frametime_over_cutoff_count"], 0);
+        assert!(fps.get("frametime_over_cutoff_max_ms").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn split_header_and_rows_wait_for_newline_and_are_counted_once() {
+        let dir = temp_log_dir();
+        let mut log = std::fs::File::create(dir.join("frame.csv")).unwrap();
+        let mut c = MangoHudCollector::with_log_dir(None, dir.clone());
+        log.write_all(b"fps,frame").unwrap();
+        assert!(c.collect().unwrap().is_none());
+        log.write_all(b"time\r\n60,16\n4,2").unwrap();
+        let first = c.collect().unwrap().unwrap();
+        assert_eq!(first["rigsignal"]["fps"]["frametime_sample_count"], 1);
+        assert!(c.collect().unwrap().is_none());
+
+        // Both R1 examples: split inside frametime, then inside FPS.
+        log.write_all(b"50\n6").unwrap();
+        let second = c.collect().unwrap().unwrap();
+        let fps = &second["rigsignal"]["fps"];
+        assert_eq!(fps["current"], 4);
+        assert_eq!(fps["frametime_sample_count"], 1);
+        assert_eq!(fps["frametime_over_cutoff_max_ms"], 250.0);
+        assert_eq!(fps["stutter_count"], 0);
+        log.write_all(b"0,250\n").unwrap();
+        let third = c.collect().unwrap().unwrap();
+        assert_eq!(third["rigsignal"]["fps"]["current"], 60);
+        assert_eq!(third["rigsignal"]["fps"]["frametime_sample_count"], 1);
+        assert_eq!(third["rigsignal"]["fps"]["frametime_over_cutoff_count"], 1);
+        assert!(c.collect().unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_tail_is_finalized_once_and_a_late_suffix_is_ignored() {
+        let dir = temp_log_dir();
+        let mut log = std::fs::File::create(dir.join("frame.csv")).unwrap();
+        let mut c = MangoHudCollector::with_log_dir(None, dir.clone());
+        log.write_all(b"fps,frametime\n4,250").unwrap();
+        assert!(c.collect().unwrap().is_none());
+        c.last_growth -= Duration::from_secs(STALE_SECS);
+        let last = c.collect().unwrap().unwrap();
+        assert_eq!(
+            last["rigsignal"]["fps"]["frametime_over_cutoff_max_ms"],
+            250.0
+        );
+        assert!(c.collect().unwrap().is_none());
+        log.write_all(b"50\n60,16\n").unwrap();
+        let next = c.collect().unwrap().unwrap();
+        assert_eq!(next["rigsignal"]["fps"]["avg_1s"], 60.0);
+        assert_eq!(next["rigsignal"]["fps"]["frametime_sample_count"], 1);
+        assert_eq!(next["rigsignal"]["fps"]["stutter_count"], 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rotation_reports_the_old_tail_separately_and_resets_header() {
+        let dir = temp_log_dir();
+        let old_path = dir.join("old.csv");
+        std::fs::write(&old_path, b"fps,frametime\n4,250").unwrap();
+        let mut c = MangoHudCollector::with_log_dir(None, dir.clone());
+        assert!(c.collect().unwrap().is_none());
+        // The observed bytes must survive losing the old pathname.
+        std::fs::rename(&old_path, dir.join("old.done")).unwrap();
+        std::fs::write(dir.join("new.csv"), b"fps,gpu,frametime\n30,0,31\n").unwrap();
+        c.last_check = None;
+        let old = c.collect().unwrap().unwrap();
+        assert_eq!(old["rigsignal"]["fps"]["current"], 4);
+        assert_eq!(old["rigsignal"]["fps"]["frametime_over_cutoff_count"], 1);
+        let new = c.collect().unwrap().unwrap();
+        assert_eq!(new["rigsignal"]["fps"]["current"], 30);
+        assert_eq!(new["rigsignal"]["fps"]["frametime_ms"], 31.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn renaming_the_same_file_preserves_its_incomplete_row() {
+        let dir = temp_log_dir();
+        let path = dir.join("old.csv");
+        let mut log = std::fs::File::create(&path).unwrap();
+        let mut c = MangoHudCollector::with_log_dir(None, dir.clone());
+        log.write_all(b"fps,frametime\n60,16\n4,2").unwrap();
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["current"],
+            60
+        );
+        std::fs::rename(path, dir.join("renamed.csv")).unwrap();
+        c.last_check = None;
+        assert!(c.collect().unwrap().is_none());
+        log.write_all(b"50\n").unwrap();
+        let final_row = c.collect().unwrap().unwrap();
+        assert_eq!(
+            final_row["rigsignal"]["fps"]["frametime_over_cutoff_max_ms"],
+            250.0
+        );
+        assert_eq!(final_row["rigsignal"]["fps"]["frametime_sample_count"], 1);
+        assert!(c.collect().unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn truncation_and_same_path_replacement_reset_the_cursor_and_headers() {
+        let dir = temp_log_dir();
+        let path = dir.join("frame.csv");
+        std::fs::write(&path, b"fps,gpu,frametime\n4,0,250\n4,25").unwrap();
+        let mut c = MangoHudCollector::with_log_dir(None, dir.clone());
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["current"],
+            4
+        );
+        std::fs::write(&path, b"fps,frametime\n60,16\n4,250").unwrap();
+        // The old tail has FPS 4 and its old layout lacks the third column.
+        let tail = c.collect().unwrap().unwrap();
+        assert_eq!(tail["rigsignal"]["fps"]["current"], 4);
+        assert!(tail["rigsignal"]["fps"].get("frametime_ms").is_none());
+        // The truncation was observed. Regrowth before the next poll must
+        // still read the new header and layout from the start.
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b".0000000000000000")
+            .unwrap();
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["frametime_ms"],
+            16.0
+        );
+        let replacement = dir.join("replacement.tmp");
+        std::fs::write(&replacement, b"fps,gpu,frametime\n30,0,31\n").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let tail = c.collect().unwrap().unwrap();
+        assert_eq!(
+            tail["rigsignal"]["fps"]["frametime_over_cutoff_max_ms"],
+            250.0
+        );
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["frametime_ms"],
+            31.0
+        );
+        assert!(c.collect().unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_stutters_use_all_eligible_times_and_strict_thresholds() {
+        let dir = temp_log_dir();
+        let mut log = std::fs::File::create(dir.join("frame.csv")).unwrap();
+        let mut c = MangoHudCollector::with_log_dir(None, dir.clone());
+        // Mean 25, so 70 counts once via the relative rule.
+        log.write_all(b"fps,frametime\n60,10\n60,10\n60,10\n60,70\n")
+            .unwrap();
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["stutter_count"],
+            1
+        );
+        // Mean 20. Equality with twice the mean does not count.
+        log.write_all(b"60,10\n60,10\n60,40\n").unwrap();
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["stutter_count"],
+            0
+        );
+        // A finite mean may still have an overflowing intermediate sum.
+        log.write_all(b"60,1e308\n60,1e308\n60,1\n60,1\n60,1\n60,1\n")
+            .unwrap();
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["stutter_count"],
+            2
+        );
+        // A steady low FPS is slow but has no spikes relative to this tick.
+        log.write_all(b"4,250\n4,250\n4,250\n4,250\n").unwrap();
+        let slow = c.collect().unwrap().unwrap();
+        assert_eq!(slow["rigsignal"]["fps"]["stutter_count"], 0);
+        assert_eq!(slow["rigsignal"]["fps"]["frametime_over_cutoff_count"], 4);
+        log.write_all(b"60,16.67\n60,16.67\n60,16.67\n4,250\n")
+            .unwrap();
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["stutter_count"],
+            1
+        );
+        // Including 400 in the mean prevents a false relative stutter at 70;
+        // the 400 ms pause exceeds twice the unfiltered mean.
+        log.write_all(b"60,10\n60,10\n60,10\n60,70\n60,400\n")
+            .unwrap();
+        assert_eq!(
+            c.collect().unwrap().unwrap()["rigsignal"]["fps"]["stutter_count"],
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn fifo_named_csv_is_skipped_without_parking_collection() {
         let dir = temp_log_dir();
         let log = dir.join("mangohud.csv");
@@ -359,7 +746,7 @@ mod tests {
         // before open. O_NOFOLLOW must reject it rather than trusting either
         // the discovery metadata or the destination file.
         let mut collector = MangoHudCollector::with_log_dir(None, dir);
-        collector.maybe_switch_log();
+        collector.log_path = latest_log(&collector.log_dir);
         std::fs::remove_file(&log).unwrap();
         let replacement = temp_log_dir().join("replacement.csv");
         std::fs::File::create(&replacement)
@@ -368,7 +755,7 @@ mod tests {
             .unwrap();
         symlink(&replacement, &log).unwrap();
         let (done, result) = mpsc::channel();
-        std::thread::spawn(move || done.send(collector.read_new_rows()).unwrap());
+        std::thread::spawn(move || done.send(collector.read_new_rows(false)).unwrap());
         assert!(result
             .recv_timeout(Duration::from_millis(500))
             .expect("a selected CSV replaced by a symlink must not be followed")
