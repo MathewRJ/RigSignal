@@ -4,7 +4,7 @@ All notable changes to RigSignal will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [0.4.0] — unreleased (date set at the release window)
+## [0.4.0] — 2026-12-06
 
 #### Breaking changes
 
