@@ -106,7 +106,9 @@ stream.
 | `rigsignal.summary.ended` | boolean | `true` on session-end document. Always present on the summary doc. |
 | `rigsignal.summary.duration_s` | long | Total session duration in seconds. Always present. (Not `duration_secs` — corrected from a prior version of this doc.) |
 | `rigsignal.summary.fps_coverage_s` | long | Number of instrumented seconds (FPS samples) over the session; the coverage denominator for `total_frames`. Always present, including `0` when no FPS samples were captured. |
-| `rigsignal.summary.stutter_count` | long | Total stutter-frame count summed across the session's frame-stream ticks. Always present. |
+| `rigsignal.summary.stutter_count` | long | Sum of the per-tick stutter counts. Always present. The definition of a MangoHud stutter changes with the agent version as described under the frame stream. |
+| `rigsignal.summary.frametime_over_cutoff_count` | long | Sum of the MangoHud ticks’ over-cutoff sample counts. Zero means at least one tick supplied a count and every supplied count was zero. Absent when the session supplied no counts. |
+| `rigsignal.summary.frametime_over_cutoff_max_ms` | double | Largest reported over-cutoff sample in milliseconds across all measured MangoHud ticks. Present only when a tick supplied a maximum. |
 | `rigsignal.summary.avg_fps` | float | Average FPS over session. Present only when `fps_coverage_s > 0`. (Not `fps_avg` — corrected from a prior version of this doc.) |
 | `rigsignal.summary.low_1pct_fps` | long | 1% low FPS over session. Present only when `fps_coverage_s > 0`. (Not `fps_1pct_low` — corrected from a prior version of this doc.) |
 | `rigsignal.summary.total_frames` | long | Frames counted by summing `avg_1s` FPS samples over instrumented one-second ticks only; not session duration × average FPS. Present only when `fps_coverage_s > 0`. |
@@ -216,7 +218,28 @@ Fields are under `rigsignal.fps.*` (not `rigsignal.frame.*`) to match the Linux 
 | `rigsignal.fps.low_01pct` | integer | fps | 0.1% low FPS. Always present. |
 | `rigsignal.fps.frametime_ms` | float | ms | Mean frame time. Present only when frametime data is available for the tick. **Gamescope path only:** this value is a sample-derived approximation computed as `1000 / fps` for each sample, not a per-frame measurement — it is coarser than the MangoHud and PresentMon paths, which read frametimes directly. |
 | `rigsignal.fps.frametime_variance` | float | ms² | Frame time variance. Present only on the MangoHud (Linux) and PresentMon (Windows) paths — **not emitted on the Gamescope stats-pipe path**, which does not compute variance. |
-| `rigsignal.fps.stutter_count` | integer | — | Frames this tick with frametime > 2× the tick's mean frametime. Always present (`0` when no stutters or no frametime data). On the Gamescope path this is derived from the same sample-based approximate frametimes as `frametime_ms` above. |
+| `rigsignal.fps.stutter_count` | integer | — | On MangoHud, count eligible timings strictly greater than twice the mean of all eligible timings in the tick, including long samples in both the mean and the comparison. Gamescope and PresentMon retain their twice-tick-mean definitions. Gamescope derives timing from sampled FPS. Zero is also emitted when timing is unavailable. |
+| `rigsignal.fps.frametime_sample_count` | long | samples | Number of eligible MangoHud timing samples parsed this tick, including samples above the cutoff. Present when at least one qualifies. |
+| `rigsignal.fps.frametime_cutoff_ms` | double | ms | Cutoff applied to these samples (currently 200 ms). Present with the sample count. |
+| `rigsignal.fps.frametime_over_cutoff_count` | long | samples | Count of eligible samples strictly above the cutoff. Present with the sample count, including zero. |
+| `rigsignal.fps.frametime_over_cutoff_max_ms` | double | ms | Longest eligible sample strictly above the cutoff. Present when the over-cutoff count is positive. |
+
+An eligible MangoHud timing sample has finite FPS of at least 1 and a finite,
+positive frametime. The logger can sample periodically, so a recorded row may
+represent only part of the interval being observed. Missing rows, sub-1-FPS
+rows and ticks with no eligible timings provide no over-cutoff measurement.
+Gamescope and PresentMon omit these four sample and cutoff fields.
+
+The MangoHud reader waits for a newline across reads and flushes an unterminated
+tail once on a log switch or after 10 seconds without growth. A writer that
+pauses mid-number for that long can leave a syntactically valid partial value.
+A zero count describes the samples parsed during that tick.
+
+MangoHud still uses timings at or below 200 ms for `frametime_ms` and
+`frametime_variance`. The revised stutter calculation includes eligible long
+samples in its mean. Through agent 0.3.5, it excluded them and used only the
+twice-mean rule. Segment historical stutter comparisons by collection path
+and `rigsignal.session.agent_version`.
 
 Note: a `rigsignal.fps.stutter_detected` boolean field and a per-tick
 `rigsignal.performance.bottleneck` field do not currently exist in any
