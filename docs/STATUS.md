@@ -1,6 +1,6 @@
 # RigSignal — Project Status
 
-Last updated: 2026-09-09 (0.3.5 release)
+Last updated: 2026-12-06 (0.4.0 release)
 Active streams: main (local ElasticHome deployment) + offline (air-gapped, not yet forked)
 
 ## Publication hygiene — 2026-09-10
@@ -67,6 +67,7 @@ bundled local stack pins to a tested version).
 | 0.3.3 release — idempotency and DL2 recovery carries | 🟢 Published 2026-08-06 | ▓▓▓▓▓▓▓▓▓▓ |
 | 0.3.4 release — frame-source fix, input hardening, eBPF unship | 🟢 Published 2026-08-26 | ▓▓▓▓▓▓▓▓▓▓ |
 | 0.3.5 release — security hardening, packaging guards, fd-anchored publication | 🟢 Published 2026-09-09 | ▓▓▓▓▓▓▓▓▓▓ |
+| 0.4.0 release — MangoHud stutter rule, over-cutoff fields, outage and delivery-health fixes | 🟢 Published 2026-12-06 | ▓▓▓▓▓▓▓▓▓▓ |
 
 ## At a glance — offline branch (not yet forked)
 
@@ -107,12 +108,13 @@ bundled local stack pins to a tested version).
 
 ## Active work package
 
-**0.3.5 is published** (tag `v0.3.5`, 2026-09-09). It includes peer-identity
-pseudonymisation, safe asset-publication hardening, the eBPF post-OTA unit
-guard, and fd-anchored publication/idempotency coverage.
-Historical: 0.3.4 (2026-08-26) shipped the frame-source lifecycle fix,
-containment hardening, GPU collect-time retry, workflow-input validation, the
-viewer-role source pin, and the eBPF daemon/unit unship.
+**0.4.0 is published** (tag `v0.4.0`, 2026-12-06). It changes the Linux
+MangoHud stutter rule to count long samples (breaking for trends; see the
+changelog), adds the MangoHud over-cutoff fields, keeps a transient
+Elasticsearch outage from becoming a crash loop, and reports delivery health.
+Historical: 0.3.5 (2026-09-09) shipped peer-identity pseudonymisation, safe
+asset-publication hardening, the eBPF post-OTA unit guard, and fd-anchored
+publication/idempotency coverage.
 
 **Retention caveat (R1).** A final is pruned only when the discovered
 elastic-agent is HEALTHY, its registry is readable, the matching
