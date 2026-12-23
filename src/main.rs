@@ -802,6 +802,7 @@ struct SessionCollection<'a> {
     acc: SessionAccumulators,
     // Preserve the last target for the final summary after a game exits.
     last_known_game: Option<session::Target>,
+    exit_summary_written: bool,
 }
 
 impl<'a> SessionCollection<'a> {
@@ -818,6 +819,7 @@ impl<'a> SessionCollection<'a> {
             session_tick: 0,
             acc: SessionAccumulators::new(),
             last_known_game: None,
+            exit_summary_written: false,
         }
     }
 
@@ -826,10 +828,11 @@ impl<'a> SessionCollection<'a> {
         event: SessionEvent,
         session: &mut session::SessionManager,
         collectors: &mut [Box<dyn Collector>],
-        emit: impl std::ops::AsyncFnOnce(SessionEventDocument),
+        emit: impl std::ops::AsyncFnOnce(SessionEventDocument) -> bool,
     ) {
         match event {
             SessionEvent::GameStarted(target) => {
+                self.exit_summary_written = false;
                 tracing::info!(
                     "Game detected: {} (pid {}, all_pids={:?})",
                     target.display_name,
@@ -893,7 +896,8 @@ impl<'a> SessionCollection<'a> {
                         duration_s,
                         self.session_tick
                     );
-                    emit(SessionEventDocument::Summary(summary_doc)).await;
+                    self.exit_summary_written =
+                        emit(SessionEventDocument::Summary(summary_doc)).await;
                 }
                 // Restore CLI+config overlay so the next game starts clean.
                 session.settings_overlay = self.base_settings_overlay.clone();
@@ -1370,7 +1374,7 @@ async fn run() -> Result<ExitCode> {
     let hostname = host::hostname();
 
     // Instantiate all collectors via platform-appropriate builder.
-    let mut collectors = build_collectors(None);
+    let collectors = build_collectors(None);
 
     // Session manager — CLI --label overrides [session].label in config.
     let session_label = cli.label.or_else(|| cfg.session.label.clone());
@@ -1447,7 +1451,7 @@ async fn run() -> Result<ExitCode> {
         None
     };
 
-    let mut session = session::SessionManager::new_with_label_and_settings(
+    let session = session::SessionManager::new_with_label_and_settings(
         session_label.clone(),
         settings_overlay,
     );
@@ -1456,7 +1460,7 @@ async fn run() -> Result<ExitCode> {
     // bypass the metric spool because spool/Fleet cannot preserve `_id` or
     // return the per-item acknowledgement needed for the tail checkpoint.
     #[cfg(target_os = "linux")]
-    let mut remote_connections_tailer = if cfg.elasticsearch.endpoint.trim().is_empty()
+    let remote_connections_tailer = if cfg.elasticsearch.endpoint.trim().is_empty()
         || !cfg.elasticsearch.has_delivery_credentials()
     {
         tracing::warn!("remote_connections tailer disabled: direct Elasticsearch endpoint and credentials are required");
@@ -1470,8 +1474,6 @@ async fn run() -> Result<ExitCode> {
             }
         }
     };
-    // Keep the CLI+config overlay unchanged so we can restore it after each game ends.
-    let base_settings_overlay = session.settings_overlay.clone();
     tracing::info!(
         "Session {} started{}",
         session.session_id,
@@ -1489,7 +1491,7 @@ async fn run() -> Result<ExitCode> {
 
     // Signal handlers — spawned watcher sends on a oneshot so the select! arm
     // is platform-neutral (tokio's select! macro doesn't support #[cfg] on arms).
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     #[cfg(unix)]
     tokio::spawn(async move {
         use tokio::signal::unix::SignalKind;
@@ -1510,6 +1512,58 @@ async fn run() -> Result<ExitCode> {
         let _ = shutdown_tx.send(());
     });
 
+    collect_until_shutdown(
+        CollectionInputs {
+            cfg,
+            spool_writer,
+            es_health,
+            host_snapshot,
+            hostname,
+            collectors,
+            session,
+            #[cfg(target_os = "linux")]
+            remote_connections_tailer,
+        },
+        shutdown_rx,
+        |session| match &pinned_target {
+            Some(pinned) => poll_pinned_target(pinned, &mut session.current_game),
+            None => session.poll(),
+        },
+    )
+    .await
+}
+
+struct CollectionInputs {
+    cfg: config::Config,
+    spool_writer: Option<SpoolWriter>,
+    es_health: std::sync::Arc<EsDeliveryHealth>,
+    host_snapshot: Value,
+    hostname: String,
+    collectors: Vec<Box<dyn Collector>>,
+    session: session::SessionManager,
+    #[cfg(target_os = "linux")]
+    remote_connections_tailer: Option<remote_connections::RemoteConnectionsTailer>,
+}
+
+async fn collect_until_shutdown(
+    inputs: CollectionInputs,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+    mut poll_session: impl FnMut(&mut session::SessionManager) -> SessionEvent,
+) -> Result<ExitCode> {
+    let CollectionInputs {
+        cfg,
+        mut spool_writer,
+        es_health,
+        host_snapshot,
+        hostname,
+        mut collectors,
+        mut session,
+        #[cfg(target_os = "linux")]
+        mut remote_connections_tailer,
+    } = inputs;
+    // Keep the CLI+config overlay unchanged so we can restore it after each game ends.
+    let base_settings_overlay = session.settings_overlay.clone();
+
     let mut collection = SessionCollection::new(&host_snapshot, &hostname, base_settings_overlay);
     let mut tick: u64 = 0;
 
@@ -1525,11 +1579,7 @@ async fn run() -> Result<ExitCode> {
                 let ts = utc_now();
 
                 // ── Game detection ────────────────────────────────────────────
-                let event = if let Some(ref pinned) = pinned_target {
-                    poll_pinned_target(pinned, &mut session.current_game)
-                } else {
-                    session.poll()
-                };
+                let event = poll_session(&mut session);
                 collection
                     .handle_event(event, &mut session, &mut collectors, async |document| {
                         match document {
@@ -1539,17 +1589,20 @@ async fn run() -> Result<ExitCode> {
                                 {
                                     tracing::warn!("Failed to ship game-detected doc: {}", error_for_log(&e));
                                 }
+                                false
                             }
                             SessionEventDocument::Summary(doc) => {
-                                if let Err(e) =
-                                    write_output(&cfg, &mut spool_writer, vec![doc], &es_health).await
-                                {
+                                let outcome =
+                                    write_output(&cfg, &mut spool_writer, vec![doc], &es_health).await;
+                                let written = matches!(&outcome, Ok(result) if result.succeeded == 1);
+                                if let Err(e) = outcome {
                                     tracing::warn!("Failed to ship summary doc on game exit: {}", error_for_log(&e));
                                 } else if matches!(cfg.output.mode, OutputMode::Elasticsearch) {
                                     if let Err(e) = shipper::trigger_transform_sync(&cfg, "rigsignal-game-timeline").await {
                                         tracing::warn!("transform schedule_now failed (non-fatal): {}", e);
                                     }
                                 }
+                                written
                             }
                         }
                     })
@@ -1677,7 +1730,7 @@ async fn run() -> Result<ExitCode> {
     session.remove_session_json();
 
     let mut summary_written = false;
-    if collection.session_tick > 0 {
+    if collection.session_tick > 0 && !collection.exit_summary_written {
         let duration_s = collection.session_start.elapsed().as_secs();
         let summary_doc = build_summary_doc(
             &session,
@@ -3623,6 +3676,7 @@ mod tests {
             if let SessionEventDocument::Summary(doc) = document {
                 summaries.push(doc);
             }
+            true
         };
         let target = |name: &str| {
             session::Target::from_steam(name.to_owned(), u32::MAX, 0, vec![0], None, None, None)
@@ -3768,6 +3822,129 @@ mod tests {
         let fields = &doc["rigsignal"]["summary"];
         assert_eq!(fields["frametime_over_cutoff_count"], 4);
         assert_eq!(fields["frametime_over_cutoff_max_ms"], 510.012345);
+    }
+
+    struct SummaryTestCollector(Option<u32>);
+
+    impl Collector for SummaryTestCollector {
+        fn dataset(&self) -> &'static str {
+            "rigsignal.frame"
+        }
+
+        fn set_game_pid(&mut self, pid: Option<u32>) {
+            self.0 = pid;
+        }
+
+        fn collect(&mut self) -> Result<Option<Value>> {
+            Ok(self
+                .0
+                .map(|_| json!({"rigsignal": {"fps": {"avg_1s": 60.0}}})))
+        }
+    }
+
+    struct SummaryTestDirectory(PathBuf);
+
+    impl Drop for SummaryTestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn summary_test_game(name: &str, pid: u32) -> session::Target {
+        session::Target::from_steam(name.to_owned(), 42, pid, vec![pid], None, None, None)
+    }
+
+    async fn spooled_summaries(detections: Vec<Option<session::Target>>) -> Result<Vec<Value>> {
+        let mut session = session::SessionManager::new_with_label(Some("summary-test".into()));
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
+        session.set_session_json_path(dir.0.join("session-state").join("session.json"));
+        let cfg = config::Config {
+            elasticsearch: Default::default(),
+            output: config::OutputConfig {
+                mode: OutputMode::Spool,
+                spool_dir: dir.0.join("spool"),
+                ..Default::default()
+            },
+            collection: Default::default(),
+            privacy: Default::default(),
+            session: Default::default(),
+        };
+        let spool_writer = SpoolWriter::new(&cfg.output.spool_dir, 0, 0, 72)?;
+        let spool_dir = cfg.output.spool_dir.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let mut shutdown_tx = Some(shutdown_tx);
+        let mut detections = detections.into_iter();
+        collect_until_shutdown(
+            CollectionInputs {
+                cfg,
+                spool_writer: Some(spool_writer),
+                es_health: Default::default(),
+                host_snapshot: json!({}),
+                hostname: "test-host".into(),
+                collectors: vec![Box::new(SummaryTestCollector(None))],
+                session,
+                #[cfg(target_os = "linux")]
+                remote_connections_tailer: None,
+            },
+            shutdown_rx,
+            |session| {
+                let detected = detections.next().expect("polled after shutdown");
+                if detections.len() == 0 {
+                    shutdown_tx.take().unwrap().send(()).unwrap();
+                }
+                session.observe_detected_target(detected, std::time::Instant::now())
+            },
+        )
+        .await?;
+
+        let mut summaries = Vec::new();
+        for entry in std::fs::read_dir(spool_dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("ndjson") {
+                continue;
+            }
+            for line in std::fs::read_to_string(path)?.lines() {
+                let doc: Value = serde_json::from_str(line)?;
+                if doc.pointer("/rigsignal/summary/duration_s").is_some() {
+                    summaries.push(doc);
+                }
+            }
+        }
+        Ok(summaries)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_shutdown_does_not_repeat_game_exit_summary() -> Result<()> {
+        let game = summary_test_game("Game A", i32::MAX as u32);
+        // The second None is an idle tick after the exit has reset the tick counter.
+        let summaries = spooled_summaries(vec![Some(game), None, None]).await?;
+        assert_eq!(summaries.len(), 1, "{summaries:#?}");
+        assert_eq!(summaries[0]["rigsignal"]["game"]["name"], "Game A");
+        assert_eq!(summaries[0]["rigsignal"]["summary"]["fps_coverage_s"], 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_summarizes_new_game_after_previous_game_exits() -> Result<()> {
+        let game_a = summary_test_game("Game A", i32::MAX as u32);
+        let game_b = summary_test_game("Game B", i32::MAX as u32 - 1);
+        let summaries = spooled_summaries(vec![Some(game_a), None, Some(game_b)]).await?;
+        assert_eq!(summaries.len(), 2, "{summaries:#?}");
+        assert_eq!(summaries[0]["rigsignal"]["game"]["name"], "Game A");
+        assert_eq!(summaries[1]["rigsignal"]["game"]["name"], "Game B");
+        assert_eq!(summaries[1]["rigsignal"]["summary"]["fps_coverage_s"], 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_summarizes_game_after_direct_pid_switch() -> Result<()> {
+        let game_a = summary_test_game("Game A", i32::MAX as u32);
+        let game_b = summary_test_game("Game B", i32::MAX as u32 - 1);
+        let summaries = spooled_summaries(vec![Some(game_a), Some(game_b)]).await?;
+        assert_eq!(summaries.len(), 1, "{summaries:#?}");
+        assert_eq!(summaries[0]["rigsignal"]["game"]["name"], "Game B");
+        assert_eq!(summaries[0]["rigsignal"]["summary"]["avg_fps"], 60.0);
+        Ok(())
     }
 
     #[test]

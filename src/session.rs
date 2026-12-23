@@ -180,8 +180,14 @@ impl SessionManager {
         }
         self.last_scan = Some(now);
 
-        let detected = scan_for_game();
+        self.observe_detected_target(scan_for_game(), now)
+    }
 
+    pub(crate) fn observe_detected_target(
+        &mut self,
+        detected: Option<Target>,
+        now: Instant,
+    ) -> SessionEvent {
         match (self.current_game.take(), detected) {
             (None, None) => {
                 // Log "no game" at INFO once every 30 s so service logs show detection
@@ -243,6 +249,11 @@ impl SessionManager {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_session_json_path(&mut self, path: PathBuf) {
+        self.session_json_path = path;
     }
 
     /// Build the base document fields included in every per-tick doc.
