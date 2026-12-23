@@ -42,6 +42,7 @@ const COL_MS_BETWEEN_PRESENTS: &str = "MsBetweenPresents";
 // ── FrameSource trait ─────────────────────────────────────────────────────────
 
 pub(crate) trait FrameSource: Send {
+    fn capture_source(&self) -> &'static str;
     fn next_sample(&mut self) -> Option<FrameSample>;
     fn attach(&mut self, pid: u32);
     fn detach(&mut self);
@@ -141,6 +142,10 @@ impl Drop for PresentMonSource {
 }
 
 impl FrameSource for PresentMonSource {
+    fn capture_source(&self) -> &'static str {
+        "presentmon"
+    }
+
     fn attach(&mut self, pid: u32) {
         // Always tear down a prior instance first.
         self.detach();
@@ -360,6 +365,7 @@ impl Collector for FrameCollector {
             None => Ok(None),
             Some(s) => Ok(Some(json!({
                 "rigsignal": {
+                    "session": { "capture_source": self.source.capture_source() },
                     "fps": {
                         "avg_1s": s.fps,
                         "current": s.current_fps,
@@ -384,5 +390,33 @@ impl Collector for FrameCollector {
             (None, None) => {}
         }
         self.game_pid = pid;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentmon_frame_tick_records_capture_source() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(16.0).unwrap();
+        let source = PresentMonSource {
+            child: None,
+            rx: Some(rx),
+            ring: VecDeque::new(),
+            presentmon_path: None,
+            presentmon_missing_logged: false,
+        };
+        let mut collector = FrameCollector {
+            source: Box::new(source),
+            game_pid: None,
+        };
+
+        let tick = collector.collect().unwrap().unwrap();
+        assert_eq!(
+            tick["rigsignal"]["session"]["capture_source"].as_str(),
+            Some("presentmon")
+        );
     }
 }

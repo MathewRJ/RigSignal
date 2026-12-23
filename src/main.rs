@@ -637,7 +637,24 @@ fn build_game_detected_doc(
 
 // ── Accumulator helpers ───────────────────────────────────────────────────────
 
+enum SessionCaptureSource {
+    Unobserved,
+    Single(String),
+    Unproved,
+}
+
+impl SessionCaptureSource {
+    fn observe(&mut self, source: Option<&str>) {
+        match (&*self, source) {
+            (Self::Unobserved, Some(source)) => *self = Self::Single(source.to_owned()),
+            (Self::Single(previous), Some(source)) if previous.as_str() == source => {}
+            _ => *self = Self::Unproved,
+        }
+    }
+}
+
 struct SessionAccumulators {
+    capture_source: SessionCaptureSource,
     fps_samples: Vec<f64>,
     frametime_samples: Vec<f64>,
     stutter_total: i64,
@@ -654,6 +671,7 @@ struct SessionAccumulators {
 impl SessionAccumulators {
     fn new() -> Self {
         SessionAccumulators {
+            capture_source: SessionCaptureSource::Unobserved,
             fps_samples: Vec::new(),
             frametime_samples: Vec::new(),
             stutter_total: 0,
@@ -698,6 +716,11 @@ impl SessionAccumulators {
             }
 
             if let Some(fps) = gp.get("fps").and_then(|g| g.as_object()) {
+                self.capture_source.observe(
+                    gp.get("session")
+                        .and_then(|session| session.get("capture_source"))
+                        .and_then(Value::as_str),
+                );
                 if let Some(avg) = fps.get("avg_1s").and_then(|v| v.as_f64()) {
                     self.fps_samples.push(avg);
                 }
@@ -749,6 +772,138 @@ impl SessionAccumulators {
             Some("cpu")
         } else {
             Some("balanced")
+        }
+    }
+}
+
+fn start_game_collection(
+    acc: &mut SessionAccumulators,
+    collectors: &mut [Box<dyn Collector>],
+    pid: u32,
+) {
+    // Drop ticks collected before this game was detected.
+    *acc = SessionAccumulators::new();
+    for collector in collectors {
+        collector.set_game_pid(Some(pid));
+    }
+}
+
+enum SessionEventDocument {
+    GameDetected(Value),
+    Summary(Value),
+}
+
+struct SessionCollection<'a> {
+    host_snapshot: &'a Value,
+    hostname: &'a str,
+    base_settings_overlay: Option<Value>,
+    session_start: std::time::Instant,
+    session_tick: u64,
+    acc: SessionAccumulators,
+    // Preserve the last target for the final summary after a game exits.
+    last_known_game: Option<session::Target>,
+}
+
+impl<'a> SessionCollection<'a> {
+    fn new(
+        host_snapshot: &'a Value,
+        hostname: &'a str,
+        base_settings_overlay: Option<Value>,
+    ) -> Self {
+        Self {
+            host_snapshot,
+            hostname,
+            base_settings_overlay,
+            session_start: std::time::Instant::now(),
+            session_tick: 0,
+            acc: SessionAccumulators::new(),
+            last_known_game: None,
+        }
+    }
+
+    async fn handle_event(
+        &mut self,
+        event: SessionEvent,
+        session: &mut session::SessionManager,
+        collectors: &mut [Box<dyn Collector>],
+        emit: impl std::ops::AsyncFnOnce(SessionEventDocument),
+    ) {
+        match event {
+            SessionEvent::GameStarted(target) => {
+                tracing::info!(
+                    "Game detected: {} (pid {}, all_pids={:?})",
+                    target.display_name,
+                    target.pid,
+                    target.all_pids
+                );
+                start_game_collection(&mut self.acc, collectors, target.pid);
+                self.last_known_game = Some(target.clone());
+
+                // D.7: augment settings with a game profile (profile fills
+                // gaps; CLI/config overlay takes precedence).
+                if let Some(profile) = profiles::find_profile(&target) {
+                    let profile_ov = profiles::to_overlay(&profile);
+                    if !profile_ov.is_null() {
+                        tracing::info!(
+                            "Applied game profile: {} (source: profile)",
+                            profile.game.name
+                        );
+                        let base = self.base_settings_overlay.clone().unwrap_or(json!({}));
+                        // deep_merge(profile_ov, base): base wins on conflicts.
+                        session.settings_overlay = Some(deep_merge(profile_ov, base));
+                    }
+                }
+
+                // D.8: maps auto-detection (upscaler, frame-gen) — lowest precedence.
+                let maps_ov = dllscan::settings_overlay_from_maps(target.pid);
+                if !maps_ov.is_null() {
+                    tracing::info!(
+                        "Maps auto-detection: upscaler/frame-gen hints applied (pid {})",
+                        target.pid
+                    );
+                    let existing = session.settings_overlay.take().unwrap_or_else(|| json!({}));
+                    // existing wins on conflict — profile/CLI/config have higher precedence.
+                    session.settings_overlay = Some(deep_merge(maps_ov, existing));
+                }
+
+                let game_doc =
+                    build_game_detected_doc(session, self.host_snapshot, self.hostname, &target);
+                emit(SessionEventDocument::GameDetected(game_doc)).await;
+            }
+            SessionEvent::GameEnded(target) => {
+                tracing::info!("Game exited: {}", target.display_name);
+                for c in collectors {
+                    c.set_game_pid(None);
+                }
+                // Ship summary for the session that just ended.
+                // Summary uses the profile-augmented overlay (session.settings_overlay
+                // still holds the merged value from GameStarted).
+                if self.session_tick > 0 {
+                    let duration_s = self.session_start.elapsed().as_secs();
+                    let summary_doc = build_summary_doc(
+                        session,
+                        self.host_snapshot,
+                        self.hostname,
+                        duration_s,
+                        &self.acc,
+                        Some(&target),
+                    );
+                    tracing::info!(
+                        "Shipping session summary on game exit ({}s, {} ticks)",
+                        duration_s,
+                        self.session_tick
+                    );
+                    emit(SessionEventDocument::Summary(summary_doc)).await;
+                }
+                // Restore CLI+config overlay so the next game starts clean.
+                session.settings_overlay = self.base_settings_overlay.clone();
+                // Reset per-session state for next game.
+                self.acc = SessionAccumulators::new();
+                self.session_start = std::time::Instant::now();
+                self.session_tick = 0;
+                self.last_known_game = Some(target); // keep for shutdown-path fallback
+            }
+            SessionEvent::NoChange => {}
         }
     }
 }
@@ -841,6 +996,9 @@ fn build_summary_doc(
     );
     if let Some(settings) = &session.settings_overlay {
         doc = deep_merge(doc, settings.clone());
+    }
+    if let SessionCaptureSource::Single(source) = &acc.capture_source {
+        doc["rigsignal"]["session"]["capture_source"] = json!(source);
     }
     add_data_stream(&mut doc, "rigsignal.session");
     doc
@@ -1352,13 +1510,8 @@ async fn run() -> Result<ExitCode> {
         let _ = shutdown_tx.send(());
     });
 
-    // Accumulators for summary doc
-    let mut session_start = std::time::Instant::now();
+    let mut collection = SessionCollection::new(&host_snapshot, &hostname, base_settings_overlay);
     let mut tick: u64 = 0;
-    let mut session_tick: u64 = 0; // resets each time a game exits
-    let mut acc = SessionAccumulators::new();
-    // Track last seen target so summary doc includes game.name even after the target exits.
-    let mut last_known_game: Option<session::Target> = None;
 
     // 1-second tick interval; skip missed ticks (don't burst-catch-up).
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -1368,102 +1521,39 @@ async fn run() -> Result<ExitCode> {
         tokio::select! {
             _ = interval.tick() => {
                 tick += 1;
-                session_tick += 1;
+                collection.session_tick += 1;
                 let ts = utc_now();
 
                 // ── Game detection ────────────────────────────────────────────
-                match if let Some(ref pinned) = pinned_target {
+                let event = if let Some(ref pinned) = pinned_target {
                     poll_pinned_target(pinned, &mut session.current_game)
                 } else {
                     session.poll()
-                } {
-                    SessionEvent::GameStarted(target) => {
-                        tracing::info!(
-                            "Game detected: {} (pid {}, all_pids={:?})",
-                            target.display_name, target.pid, target.all_pids
-                        );
-                        for c in &mut collectors {
-                            c.set_game_pid(Some(target.pid));
-                        }
-                        last_known_game = Some(target.clone());
-
-                        // D.7: augment settings with a game profile (profile fills
-                        // gaps; CLI/config overlay takes precedence).
-                        if let Some(profile) = profiles::find_profile(&target) {
-                            let profile_ov = profiles::to_overlay(&profile);
-                            if !profile_ov.is_null() {
-                                tracing::info!(
-                                    "Applied game profile: {} (source: profile)",
-                                    profile.game.name
-                                );
-                                let base =
-                                    base_settings_overlay.clone().unwrap_or(json!({}));
-                                // deep_merge(profile_ov, base): base wins on conflicts.
-                                session.settings_overlay =
-                                    Some(deep_merge(profile_ov, base));
+                };
+                collection
+                    .handle_event(event, &mut session, &mut collectors, async |document| {
+                        match document {
+                            SessionEventDocument::GameDetected(doc) => {
+                                if let Err(e) =
+                                    write_output(&cfg, &mut spool_writer, vec![doc], &es_health).await
+                                {
+                                    tracing::warn!("Failed to ship game-detected doc: {}", error_for_log(&e));
+                                }
                             }
-                        }
-
-                        // D.8: maps auto-detection (upscaler, frame-gen) — lowest precedence.
-                        let maps_ov = dllscan::settings_overlay_from_maps(target.pid);
-                        if !maps_ov.is_null() {
-                            tracing::info!(
-                                "Maps auto-detection: upscaler/frame-gen hints applied (pid {})",
-                                target.pid
-                            );
-                            let existing =
-                                session.settings_overlay.take().unwrap_or_else(|| json!({}));
-                            // existing wins on conflict — profile/CLI/config have higher precedence.
-                            session.settings_overlay = Some(deep_merge(maps_ov, existing));
-                        }
-
-                        let game_doc = build_game_detected_doc(
-                            &session, &host_snapshot, &hostname, &target,
-                        );
-                        if let Err(e) = write_output(&cfg, &mut spool_writer, vec![game_doc], &es_health).await {
-                            tracing::warn!("Failed to ship game-detected doc: {}", error_for_log(&e));
-                        }
-                    }
-                    SessionEvent::GameEnded(target) => {
-                        tracing::info!("Game exited: {}", target.display_name);
-                        for c in &mut collectors {
-                            c.set_game_pid(None);
-                        }
-                        // Ship summary for the session that just ended.
-                        // Summary uses the profile-augmented overlay (session.settings_overlay
-                        // still holds the merged value from GameStarted).
-                        if session_tick > 0 {
-                            let duration_s = session_start.elapsed().as_secs();
-                            let summary_doc = build_summary_doc(
-                                &session,
-                                &host_snapshot,
-                                &hostname,
-                                duration_s,
-                                &acc,
-                                Some(&target),
-                            );
-                            tracing::info!(
-                                "Shipping session summary on game exit ({}s, {} ticks)",
-                                duration_s, session_tick
-                            );
-                            if let Err(e) = write_output(&cfg, &mut spool_writer, vec![summary_doc], &es_health).await {
-                                tracing::warn!("Failed to ship summary doc on game exit: {}", error_for_log(&e));
-                            } else if matches!(cfg.output.mode, OutputMode::Elasticsearch) {
-                                if let Err(e) = shipper::trigger_transform_sync(&cfg, "rigsignal-game-timeline").await {
-                                    tracing::warn!("transform schedule_now failed (non-fatal): {}", e);
+                            SessionEventDocument::Summary(doc) => {
+                                if let Err(e) =
+                                    write_output(&cfg, &mut spool_writer, vec![doc], &es_health).await
+                                {
+                                    tracing::warn!("Failed to ship summary doc on game exit: {}", error_for_log(&e));
+                                } else if matches!(cfg.output.mode, OutputMode::Elasticsearch) {
+                                    if let Err(e) = shipper::trigger_transform_sync(&cfg, "rigsignal-game-timeline").await {
+                                        tracing::warn!("transform schedule_now failed (non-fatal): {}", e);
+                                    }
                                 }
                             }
                         }
-                        // Restore CLI+config overlay so the next game starts clean.
-                        session.settings_overlay = base_settings_overlay.clone();
-                        // Reset per-session state for next game.
-                        acc = SessionAccumulators::new();
-                        session_start = std::time::Instant::now();
-                        session_tick = 0;
-                        last_known_game = Some(target); // keep for shutdown-path fallback
-                    }
-                    SessionEvent::NoChange => {}
-                }
+                    })
+                    .await;
 
                 // This is deliberately separate from the configured metric
                 // output mode: stream-boundary events need bulk create ids and
@@ -1531,7 +1621,7 @@ async fn run() -> Result<ExitCode> {
                 }
 
                 // ── Update session accumulators ───────────────────────────────
-                acc.update(&tick_docs);
+                collection.acc.update(&tick_docs);
 
                 // ── Ship (non-blocking) ───────────────────────────────────────
                 // Spawn shipping as a separate task so network latency or ES
@@ -1587,20 +1677,20 @@ async fn run() -> Result<ExitCode> {
     session.remove_session_json();
 
     let mut summary_written = false;
-    if session_tick > 0 {
-        let duration_s = session_start.elapsed().as_secs();
+    if collection.session_tick > 0 {
+        let duration_s = collection.session_start.elapsed().as_secs();
         let summary_doc = build_summary_doc(
             &session,
             &host_snapshot,
             &hostname,
             duration_s,
-            &acc,
-            last_known_game.as_ref(),
+            &collection.acc,
+            collection.last_known_game.as_ref(),
         );
         tracing::info!(
             "Shipping session summary ({}s, {} ticks)",
             duration_s,
-            session_tick
+            collection.session_tick
         );
         if let Err(e) = write_output(&cfg, &mut spool_writer, vec![summary_doc], &es_health).await {
             tracing::warn!("Failed to ship summary doc: {}", error_for_log(&e));
@@ -3434,6 +3524,215 @@ mod tests {
         std::env::set_var("RIGSIGNAL_LOG", "error");
         assert_eq!(resolve_log_filter(false, None), "error");
         std::env::remove_var("RIGSIGNAL_LOG");
+    }
+
+    #[test]
+    fn capture_source_requires_a_single_observed_frame_backend() {
+        let session = session::SessionManager::new();
+        let snapshot = json!({});
+        let path = "/rigsignal/session/capture_source";
+
+        let frame = |source: &str| {
+            json!({"rigsignal": {
+                "session": {"capture_source": source},
+                "fps": {"avg_1s": 60.0}
+            }})
+        };
+        let unknown_frame = json!({"rigsignal": {"fps": {"avg_1s": 60.0}}});
+        let summary_source = |acc: &SessionAccumulators| {
+            build_summary_doc(&session, &snapshot, "test-host", 10, acc, None)
+                .pointer(path)
+                .cloned()
+        };
+
+        for source in ["mangohud", "gamescope", "presentmon"] {
+            let mut acc = SessionAccumulators::new();
+            assert_eq!(summary_source(&acc), None);
+            acc.update(&[frame(source)]);
+            assert_eq!(summary_source(&acc), Some(json!(source)));
+
+            // A gap and the return of the same collector leave one source.
+            acc.update(&[]);
+            assert_eq!(summary_source(&acc), Some(json!(source)));
+            acc.update(&[frame(source)]);
+            assert_eq!(summary_source(&acc), Some(json!(source)));
+
+            acc.update(std::slice::from_ref(&unknown_frame));
+            acc.update(&[frame(source)]);
+            assert_eq!(summary_source(&acc), None);
+        }
+
+        let mut acc = SessionAccumulators::new();
+        acc.update(&[frame("mangohud"), frame("gamescope"), frame("mangohud")]);
+        assert_eq!(summary_source(&acc), None);
+    }
+
+    #[test]
+    fn non_frame_tick_omits_capture_source_and_preserves_summary_label() {
+        let session = session::SessionManager::new();
+        let base = session.base_doc("test-host");
+        let path = "/rigsignal/session/capture_source";
+        let frame = deep_merge(
+            base.clone(),
+            json!({"rigsignal": {
+                "session": {"capture_source": "mangohud"},
+                "fps": {"avg_1s": 60.0}
+            }}),
+        );
+        let cpu = deep_merge(
+            base,
+            json!({"rigsignal": {"cpu": {"total_utilisation_pct": 35.0}}}),
+        );
+        assert_eq!(
+            frame["rigsignal"]["session"]["id"].as_str(),
+            Some(session.session_id.as_str())
+        );
+        let frame_source = frame.pointer(path).and_then(Value::as_str);
+        assert_eq!(frame_source, Some("mangohud"));
+        assert!(cpu.pointer(path).is_none());
+
+        let mut acc = SessionAccumulators::new();
+        acc.update(&[cpu, frame]);
+        let summary = build_summary_doc(&session, &json!({}), "test-host", 10, &acc, None);
+        let summary_source = summary.pointer(path).and_then(Value::as_str);
+        assert_eq!(summary_source, Some("mangohud"));
+    }
+
+    #[test]
+    fn unlabelled_first_frame_leaves_summary_capture_source_absent() {
+        let session = session::SessionManager::new();
+        let path = "/rigsignal/session/capture_source";
+        let mut acc = SessionAccumulators::new();
+        acc.update(&[json!({"rigsignal": {"fps": {"avg_1s": 60.0}}})]);
+        acc.update(&[json!({"rigsignal": {
+            "session": {"capture_source": "mangohud"},
+            "fps": {"avg_1s": 60.0}
+        }})]);
+
+        let summary = build_summary_doc(&session, &json!({}), "test-host", 10, &acc, None);
+        assert!(summary.pointer(path).is_none());
+    }
+
+    #[tokio::test]
+    async fn second_game_summary_excludes_between_game_ticks() {
+        let mut session = session::SessionManager::new();
+        let snapshot = json!({});
+        let mut collection = SessionCollection::new(&snapshot, "test-host", None);
+        let mut summaries = Vec::new();
+        let mut record_summary = async |document| {
+            if let SessionEventDocument::Summary(doc) = document {
+                summaries.push(doc);
+            }
+        };
+        let target = |name: &str| {
+            session::Target::from_steam(name.to_owned(), u32::MAX, 0, vec![0], None, None, None)
+        };
+
+        // Detection updates current_game before handing the event to the collector.
+        let first = target("first test game");
+        session.current_game = Some(first.clone());
+        collection.session_tick += 1;
+        collection
+            .handle_event(
+                SessionEvent::GameStarted(first),
+                &mut session,
+                &mut [],
+                &mut record_summary,
+            )
+            .await;
+        collection.acc.update(&[json!({"rigsignal": {
+            "session": {"capture_source": "gamescope"},
+            "fps": {"avg_1s": 30.0}
+        }})]);
+        collection.session_tick += 1;
+        let first = session.current_game.take().unwrap();
+        collection
+            .handle_event(
+                SessionEvent::GameEnded(first),
+                &mut session,
+                &mut [],
+                &mut record_summary,
+            )
+            .await;
+        assert!(collection.acc.fps_samples.is_empty());
+        assert_eq!(collection.session_tick, 0);
+
+        let between_games = json!({"rigsignal": {
+            "session": {"capture_source": "gamescope"},
+            "fps": {
+                "avg_1s": 20.0,
+                "stutter_count": 8,
+                "frametime_ms": 35.0,
+                "frametime_over_cutoff_count": 5,
+                "frametime_over_cutoff_max_ms": 270.0
+            },
+            "cpu": {"total_utilisation_pct": 45.0, "temperature_c": 92.0},
+            "gpu": {"utilisation_pct": 97.0, "temperature_c": 94.0, "power_w": 300.0}
+        }});
+        collection.acc.update(std::slice::from_ref(&between_games));
+        collection.session_tick += 1;
+        collection.acc.update(std::slice::from_ref(&between_games));
+        let between_games_start = collection.session_start;
+        assert_eq!(collection.acc.fps_samples.len(), 2);
+
+        let second = target("second test game");
+        session.current_game = Some(second.clone());
+        collection.session_tick += 1;
+        collection
+            .handle_event(
+                SessionEvent::GameStarted(second),
+                &mut session,
+                &mut [],
+                &mut record_summary,
+            )
+            .await;
+        assert_eq!(collection.session_start, between_games_start);
+        assert_eq!(collection.session_tick, 2);
+        collection.acc.update(&[json!({"rigsignal": {
+            "session": {"capture_source": "mangohud"},
+            "fps": {
+                "avg_1s": 80.0,
+                "stutter_count": 1,
+                "frametime_ms": 12.5,
+                "frametime_over_cutoff_count": 2,
+                "frametime_over_cutoff_max_ms": 110.0
+            },
+            "cpu": {"total_utilisation_pct": 95.0, "temperature_c": 65.0},
+            "gpu": {"utilisation_pct": 55.0, "temperature_c": 60.0, "power_w": 120.0}
+        }})]);
+
+        collection.session_tick += 1;
+        let second = session.current_game.take().unwrap();
+        collection
+            .handle_event(
+                SessionEvent::GameEnded(second),
+                &mut session,
+                &mut [],
+                &mut record_summary,
+            )
+            .await;
+
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0]["rigsignal"]["summary"]["total_frames"], 30);
+        let second_summary = &summaries[1]["rigsignal"];
+        assert_eq!(
+            second_summary["session"]["capture_source"].as_str(),
+            Some("mangohud")
+        );
+        let fields = &second_summary["summary"];
+        assert_eq!(fields["ended"].as_bool(), Some(true));
+        assert_eq!(fields["fps_coverage_s"], 1);
+        assert_eq!(fields["stutter_count"], 1);
+        assert_eq!(fields["frametime_over_cutoff_count"], 2);
+        assert_eq!(fields["frametime_over_cutoff_max_ms"], 110.0);
+        assert_eq!(fields["avg_fps"], 80.0);
+        assert_eq!(fields["low_1pct_fps"], 80);
+        assert_eq!(fields["total_frames"], 80);
+        assert_eq!(fields["p99_frametime_ms"], 12.5);
+        assert_eq!(fields["peak_gpu_temp_c"], 60.0);
+        assert_eq!(fields["peak_cpu_temp_c"], 65.0);
+        assert_eq!(fields["peak_gpu_power_w"], 120.0);
+        assert_eq!(fields["bottleneck_dominant"], "cpu");
     }
 
     #[test]

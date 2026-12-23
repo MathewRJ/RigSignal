@@ -416,7 +416,12 @@ impl FrameCollector {
             ft_values.iter().filter(|&&ft| ft > 2.0 * avg_ft).count() as i64
         };
         fps_map.insert("stutter_count".to_string(), Value::from(stutter_count));
-        Some(serde_json::json!({ "rigsignal": { "fps": fps_map } }))
+        Some(serde_json::json!({
+            "rigsignal": {
+                "session": { "capture_source": "gamescope" },
+                "fps": fps_map,
+            }
+        }))
     }
 }
 
@@ -730,6 +735,10 @@ mod tests {
         let document = wait_for_sample(&mut collector);
         writer.join().unwrap();
         assert_eq!(document["rigsignal"]["fps"]["current"], 60);
+        assert_eq!(
+            document["rigsignal"]["session"]["capture_source"],
+            "gamescope"
+        );
     }
 
     #[test]
@@ -899,9 +908,11 @@ mod tests {
         let mut collector = FrameCollector::with_runtime_dir(None, run_dir);
         collector.mango = MangoHudCollector::with_log_dir(None, log_dir);
         collector.game_active = true;
+        let document = collector.collect().unwrap().unwrap();
+        assert_eq!(document["rigsignal"]["fps"]["current"], 60);
         assert_eq!(
-            collector.collect().unwrap().unwrap()["rigsignal"]["fps"]["current"],
-            60
+            document["rigsignal"]["session"]["capture_source"],
+            "mangohud"
         );
     }
 

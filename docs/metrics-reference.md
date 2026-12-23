@@ -44,10 +44,13 @@ One document on game start, updated on game end. The primary correlation anchor.
 
 | Field | Type | Description |
 |-------|------|-------------|
+| `rigsignal.session.capture_source` | keyword | On the final summary, the sole source of its accumulated frame ticks: `mangohud`, `gamescope`, or `presentmon`. Omitted on agent-start and game-detected documents, which precede collection for those events. Also omitted when the summary has no frame ticks, mixed sources, or a frame tick with unknown provenance. |
 | `rigsignal.session.label` | keyword | Auto-generated label: `<slug>-YYYYMMDD-N`. Present only when a label has been assigned. |
 | `rigsignal.session.label_source` | keyword | `auto` or `manual`. Always present. |
 | `rigsignal.session.sequence_number` | long | Per-game-per-day counter (auto labels only). Present only when assigned. |
 | `rigsignal.session.opt_in_public` | boolean | Whether anonymous data is shared publicly. Always present; currently hardcoded to `false` — opt-in public sharing is not yet implemented. |
+
+A gap in frame ticks or a return of the same backend leaves the source label unchanged.
 
 ### Hardware snapshot
 
@@ -100,6 +103,9 @@ new index or roll over to a new backing index before mixing both shapes in one d
 stream.
 
 ### Session summary (updated on game exit)
+
+The session template maps `rigsignal.summary.fps_coverage_s` as a `long` gauge
+in seconds.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -212,6 +218,7 @@ Fields are under `rigsignal.fps.*` (not `rigsignal.frame.*`) to match the Linux 
 
 | Field | Type | Unit | Description |
 |-------|------|------|-------------|
+| `rigsignal.session.capture_source` | keyword | — | `mangohud`, `gamescope`, or `presentmon`. |
 | `rigsignal.fps.current` | integer | fps | FPS of the most recent frame sample in the tick window. Always present. |
 | `rigsignal.fps.avg_1s` | float | fps | Mean FPS over the tick interval. Always present. |
 | `rigsignal.fps.low_1pct` | integer | fps | 1% low FPS (sorted-ascending percentile over the tick window). Always present. |

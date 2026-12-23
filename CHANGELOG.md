@@ -4,6 +4,13 @@ All notable changes to RigSignal will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+#### Added
+
+- Record frame capture source on frame ticks and on session summaries with a single observed backend.
+- Map session FPS coverage as a long gauge in seconds in new backing indices.
+
 ## [0.4.0] — 2026-12-06
 
 #### Breaking changes
