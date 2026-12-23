@@ -3874,7 +3874,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let mut shutdown_tx = Some(shutdown_tx);
         let mut detections = detections.into_iter();
-        collect_until_shutdown(
+        let _ = collect_until_shutdown(
             CollectionInputs {
                 cfg,
                 spool_writer: Some(spool_writer),
