@@ -336,6 +336,10 @@
                   "ignore_above": 1024,
                   "type": "keyword"
                 },
+                "capture_source": {
+                  "ignore_above": 1024,
+                  "type": "keyword"
+                },
                 "id": {
                   "time_series_dimension": true,
                   "type": "keyword"
@@ -455,6 +459,13 @@
                 },
                 "ended": {
                   "type": "boolean"
+                },
+                "fps_coverage_s": {
+                  "meta": {
+                    "unit": "s"
+                  },
+                  "time_series_metric": "gauge",
+                  "type": "long"
                 },
                 "frametime_over_cutoff_count": {
                   "meta": {},

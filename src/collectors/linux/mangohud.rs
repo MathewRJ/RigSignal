@@ -375,7 +375,12 @@ impl MangoHudCollector {
         };
         fps_map.insert("stutter_count".to_string(), Value::from(stutter_count));
 
-        Ok(Some(serde_json::json!({ "rigsignal": { "fps": fps_map } })))
+        Ok(Some(serde_json::json!({
+            "rigsignal": {
+                "session": { "capture_source": "mangohud" },
+                "fps": fps_map,
+            }
+        })))
     }
 }
 
@@ -459,6 +464,10 @@ mod tests {
         .unwrap();
         let mut collector = MangoHudCollector::with_log_dir(None, dir.clone());
         let tick = collector.collect().unwrap().unwrap();
+        assert_eq!(
+            tick["rigsignal"]["session"]["capture_source"].as_str(),
+            Some("mangohud")
+        );
         assert_eq!(
             tick["rigsignal"]["fps"],
             serde_json::json!({

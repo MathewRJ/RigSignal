@@ -159,6 +159,10 @@
                   "ignore_above": 1024,
                   "type": "keyword"
                 },
+                "capture_source": {
+                  "ignore_above": 1024,
+                  "type": "keyword"
+                },
                 "id": {
                   "time_series_dimension": true,
                   "type": "keyword"

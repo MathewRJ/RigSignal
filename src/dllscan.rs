@@ -120,6 +120,9 @@ pub(crate) fn detect_upscaler_from_paths(paths: &[String]) -> Option<String> {
     if any("ffx_fsr") || any("libffx_fsr") || any("amd_fidelityfx_vk") || any("openfsr") {
         return Some("fsr".into());
     }
+    if any("amd_fidelityfx_dx12.dll") || any("amd_fidelityfx_upscaler_") {
+        return Some("fsr".into());
+    }
 
     None
 }
@@ -140,6 +143,12 @@ pub(crate) fn detect_frame_gen_from_paths(paths: &[String]) -> Option<String> {
     // AFMF — AMD Fluid Motion Frames (driver-level, rarely appears in maps).
     if any("afmf") {
         return Some("afmf".into());
+    }
+    // A combined FidelityFX DLL shows that the code is present, but does not
+    // show that the game generates frames. A false "frame generation on"
+    // report cannot be recalled, while a missing report can be filled in later.
+    if any("amd_fidelityfx_framegeneration_") {
+        return Some("fsr3".into());
     }
 
     None
@@ -415,5 +424,81 @@ mod tests {
         let settings = &overlay["rigsignal"]["settings"];
         assert_eq!(settings["frame_gen"]["tech"], "dlss3");
         assert!(settings["frame_gen"].is_object());
+    }
+
+    // Extract the pathname field from an invented maps line for the path matchers.
+    fn paths_from_example_maps_line(line: &str) -> Vec<String> {
+        let path = line
+            .splitn(6, char::is_whitespace)
+            .nth(5)
+            .expect("fixture must have a pathname");
+        paths(&[path])
+    }
+
+    #[test]
+    fn test_amd_fidelityfx_combined_dx12() {
+        let p = paths_from_example_maps_line(
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_dx12.dll",
+        );
+        assert_eq!(detect_upscaler_from_paths(&p).as_deref(), Some("fsr"));
+        assert_eq!(detect_frame_gen_from_paths(&p), None);
+    }
+
+    #[test]
+    fn test_amd_fidelityfx_combined_vk() {
+        let p = paths_from_example_maps_line(
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_vk.dll",
+        );
+        assert_eq!(detect_upscaler_from_paths(&p).as_deref(), Some("fsr"));
+        assert_eq!(detect_frame_gen_from_paths(&p), None);
+    }
+
+    #[test]
+    fn test_amd_fidelityfx_upscaler_dx12() {
+        let p = paths_from_example_maps_line(
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_upscaler_dx12.dll",
+        );
+        assert_eq!(detect_upscaler_from_paths(&p).as_deref(), Some("fsr"));
+        assert!(detect_frame_gen_from_paths(&p).is_none());
+    }
+
+    #[test]
+    fn test_amd_fidelityfx_upscaler_vk() {
+        let p = paths_from_example_maps_line(
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_upscaler_vk.dll",
+        );
+        assert_eq!(detect_upscaler_from_paths(&p).as_deref(), Some("fsr"));
+        assert!(detect_frame_gen_from_paths(&p).is_none());
+    }
+
+    #[test]
+    fn test_amd_fidelityfx_framegeneration_dx12() {
+        let p = paths_from_example_maps_line(
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_framegeneration_dx12.dll",
+        );
+        assert_eq!(detect_frame_gen_from_paths(&p).as_deref(), Some("fsr3"));
+        assert!(detect_upscaler_from_paths(&p).is_none());
+    }
+
+    #[test]
+    fn test_amd_fidelityfx_framegeneration_vk() {
+        let p = paths_from_example_maps_line(
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_framegeneration_vk.dll",
+        );
+        assert_eq!(detect_frame_gen_from_paths(&p).as_deref(), Some("fsr3"));
+        assert!(detect_upscaler_from_paths(&p).is_none());
+    }
+
+    #[test]
+    fn test_amd_fidelityfx_loader_alone() {
+        for line in [
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_loader_dx12.dll",
+            "7f000000-7f001000 r-xp 00000000 08:01 12345 /home/x/.steam/steam/steamapps/common/Game/amd_fidelityfx_loader_vk.dll",
+        ] {
+            let p = paths_from_example_maps_line(line);
+            assert!(detect_upscaler_from_paths(&p).is_none());
+            assert!(detect_frame_gen_from_paths(&p).is_none());
+            assert!(settings_overlay_from_paths(&p).is_null());
+        }
     }
 }
