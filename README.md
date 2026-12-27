@@ -3,10 +3,11 @@
 RigSignal is a gaming telemetry agent for Elastic. A lightweight Rust binary
 (`rigsignal-agent`) runs alongside your games, collecting FPS/frame timing, GPU
 and CPU utilisation and temperature, memory, storage, network, audio, and
-power metrics, and ships them to Elasticsearch as a per-dataset NDJSON spool
-for analysis in Kibana. On Linux, an optional eBPF daemon adds kernel-level
-scheduler, block I/O, GPU fence, futex, and VFS telemetry. Linux and Windows
-are both supported; eBPF is Linux-only.
+power metrics, and sends them to Elasticsearch, or writes them to files in
+spool mode, for analysis in Kibana. Kernel-level scheduler, block I/O, GPU
+fence, futex, and VFS telemetry need a separate eBPF daemon that no release since 0.3.4
+contains (see [`docs/ebpf.md`](docs/ebpf.md)). Linux and Windows are both
+supported; eBPF is Linux-only.
 
 0.3.0 adds RigSignal's first built-in diagnostic: `rigsignal-agent diagnose
 display` (D6) — a CLI check that compares a Gamescope `modes.cfg` override
@@ -35,7 +36,7 @@ configuration against hardware state directly — the first of which is D6.
 
 ## Quick start
 
-### Linux installer channels (recommended; agent-only by default)
+### Linux installer channels (recommended; agent only)
 
 ```bash
 # Latest channel (mutable; resolves the current release payload)
@@ -47,13 +48,12 @@ curl -sSfL "https://github.com/MathewRJ/RigSignal/releases/download/v${VERSION}/
 ```
 
 Installs `rigsignal-agent` and the `rigsignal` launcher to `~/.local/bin`
-(no root required) and sets up the user systemd service. The default install
-is agent-only; add `--with-ebpf` to install and start the pre-built eBPF
-service with one `sudo` prompt.
+(no root required) and sets up the user systemd service. It does not set up
+the eBPF daemon.
 Works on SteamOS and other read-only-root distros — this is the recommended
 path on Steam Deck.
 
-### Arch Linux / CachyOS / Manjaro (AUR, builds from source incl. eBPF)
+### Arch Linux / CachyOS / Manjaro (AUR, builds from source, agent only)
 
 ```bash
 yay -S rigsignal-git
@@ -68,8 +68,8 @@ sudo rpm -i rigsignal-0.4.0-1.x86_64.rpm               # Fedora / RHEL / openSUS
 ```
 
 Download these from the [Releases page](https://github.com/MathewRJ/RigSignal/releases).
-If you want eBPF with a distro package, run the one-line installer alongside
-it, or use the AUR package instead.
+No release since 0.3.4 contains the eBPF daemon; to use it you build it
+yourself ([`docs/ebpf.md`](docs/ebpf.md)).
 
 ### Windows
 
@@ -100,8 +100,11 @@ Windows has no `rigsignal` launcher yet in this release — configure
 `rigsignal-agent.exe` by hand (see [`docs/install.md`](docs/install.md)) and
 run it directly, or wrap it in a Steam launch option.
 
-MangoHud (Linux) is configured automatically by the one-line installer to
-write frame-timing CSVs — no extra setup needed for `rigsignal.fps.*` data.
+The one-line installer sets MangoHud (Linux) up to write frame-timing files.
+Outside Gaming Mode it writes them only while its overlay is shown: start the
+game with `RIGSIGNAL_MANGOHUD=display rigsignal run %command%` to get
+`rigsignal.fps.*` data there. The log folder has to exist, see
+[`docs/steam-setup.md`](docs/steam-setup.md).
 
 ### Diagnose a display problem (Linux, Gamescope)
 
@@ -128,8 +131,8 @@ with retained boot journals and uses an explicit per-slot baseline. See
 ## Connecting to Elasticsearch
 
 RigSignal requires an Elasticsearch endpoint. [Elastic Cloud Serverless](https://www.elastic.co/cloud)
-is the recommended, quickest path; self-managed Elasticsearch 8.10+ also
-works (the integration uses TSDS index templates, which require 8.10+).
+is the recommended, quickest path; self-managed Elasticsearch 9.4.3 or newer
+also works.
 
 In Kibana → **Stack Management → API Keys**, create a key with:
 - Index privileges: `create_index`, `create`, `write`, `view_index_metadata` on `metrics-rigsignal.*` **and** `logs-rigsignal.*` (the agent ships both metrics and logs data streams)
@@ -154,10 +157,12 @@ storage, network, audio, power, and frame-timing collectors, plus session and
 event streams — 12 metrics data streams and one logs data stream in total,
 all under the `metrics-rigsignal.*` / `logs-rigsignal.*` naming convention
 (see [`docs/metrics-reference.md`](docs/metrics-reference.md) for the field
-list). Output is a per-dataset NDJSON spool that is finalized and shipped to
-Elasticsearch, with startup recovery and retention pruning for durability.
-On Linux, an optional eBPF daemon adds kernel-level scheduler latency, block
-I/O, GPU fence, futex, IRQ, and VFS probes. Windows collectors cover the same
+list). The agent sends its readings to Elasticsearch once a second. In spool
+mode it writes them to NDJSON files instead, and an Elastic Agent that you set
+up has to send them ([`docs/configuration.md`](docs/configuration.md#privacy)).
+On Linux, two of the 12 metrics streams (scheduler latency, block I/O, GPU
+fence, futex, IRQ, and VFS probes) come from a separate eBPF daemon, which no
+release since 0.3.4 contains ([`docs/ebpf.md`](docs/ebpf.md)). Windows collectors cover the same
 8 metric streams with some fields not yet populated (see the Windows caveats
 in [`docs/install.md`](docs/install.md)) and no eBPF equivalent.
 
@@ -188,7 +193,7 @@ See [`docs/STATUS.md`](docs/STATUS.md) for current release state and
 | Metrics reference | [`docs/metrics-reference.md`](docs/metrics-reference.md) | Field-by-field reference for every data stream |
 | Configuration reference | [`docs/configuration.md`](docs/configuration.md) | All config options |
 | eBPF kernel telemetry | [`docs/ebpf.md`](docs/ebpf.md) | eBPF daemon setup and probe reference |
-| Steam Deck | [`docs/steam-deck.md`](docs/steam-deck.md) | SteamOS-specific install and eBPF persistence |
+| Steam Deck | [`docs/steam-deck.md`](docs/steam-deck.md) | SteamOS-specific install |
 | Dashboard guide | [`docs/dashboards.md`](docs/dashboards.md) | Dashboard build and NDJSON reference |
 | Steam launch options | [`docs/steam-setup.md`](docs/steam-setup.md) | Per-game Steam integration |
 | Architecture | [`docs/architecture.md`](docs/architecture.md) | Agent, eBPF, and data model internals |
@@ -200,7 +205,8 @@ See [`docs/STATUS.md`](docs/STATUS.md) for current release state and
 
 - `rigsignal.session.opt_in_public` defaults to `false` — public/community
   data sharing is not enabled by default and is not currently implemented.
-- Data is sent only to the Elasticsearch endpoint you configure. No
+- Data is sent only to the Elasticsearch endpoint you configure or, in spool
+  mode, by your own Elastic Agent. No
   telemetry is sent to RigSignal's developers.
 - Some fields carry local, privacy-sensitive identifiers (for example, Steam
   Remote Play peer name/id); see the "Privacy boundary" note in

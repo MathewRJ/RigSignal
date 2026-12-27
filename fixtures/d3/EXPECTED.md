@@ -24,6 +24,11 @@ schema-v1 pending record.
 | Same multi-GPU fixture + `--learn-baseline --slot 0000:03:00.0` | learn confirmation | 0 | baseline created; `pending` absent | §1 row 1; §3 learn contract |
 | Same multi-GPU fixture with existing learned explicit baseline | `ok` | 0 | `pending` preserved | §1 row 8; §3 all other verdicts preserve |
 | `precursor-current-healthy-pci-topology.txt` + `precursor-prior-tail.log` + `precursor-boot-inventory.txt` | `precursor-warning` | 1 | `pending` preserved; never created | §1 row 5; §3 `precursor-warning` preservation |
+| Same precursor pairing + `card-lost-prior-tail.log` as prior tail or prior kernel | `card-lost-prior-boot` | 1 | `pending` preserved and reported if from an earlier boot | §1 row 5a; §3 pending preservation |
+| Same prior loss with only the audio function access line | `card-lost-prior-boot` at lower confidence | 1 | `pending` preserved | §1 row 5a |
+| Same prior loss with only the learned function's recovery failure | `gpu-recovery-failed-prior-boot` | 1 | Earlier `pending` preserved and reported. Without either scoped report, an earlier pending absence would yield `recovered`. | §1 rows 5b and 6 |
+| Same prior loss with all loss and recovery records on another PCI device and no earlier pending absence | `ok` | 0 | `pending` preserved if from this boot | §1 row 8 |
+| Same precursor pairing + oversized generated tail with first access failure cut and a later access failure retained | `card-lost-prior-boot` with missing evidence | 1 | `pending` preserved | §1 row 5a |
 | Same precursor pairing + `threshold-minus-one-prior-tail.log` | `ok` | 0 | `pending` preserved | §1 row 8; §1 precursor threshold; §3 all other verdicts preserve |
 | Same precursor pairing + `cross-slot-prior-tail.log` | `ok` | 0 | `pending` preserved | §1 row 8; §1 precursor same-BDF rule; §3 all other verdicts preserve |
 | Same precursor pairing + `outside-window-prior-tail.log` | `ok` | 0 | `pending` preserved | §1 row 8; §1 precursor 900-s window; §3 all other verdicts preserve |
@@ -32,7 +37,7 @@ schema-v1 pending record.
 | Healthy snapshot plus `absent-gpu-current-journal.log` for the same current boot | no verdict (inconsistent fixture preflight) | 2 | unchanged | §1 preflight fixture-consistency rule |
 | Any otherwise-valid snapshot paired with `unpairable-boot-inventory.txt` | no verdict (boot-ID pairing preflight) | 2 | unchanged | §1 preflight boot-identity pairing rule |
 | `malformed-pci-topology.txt` | no verdict (authoritative PCI preflight) | 2 | unchanged | §1 preflight PCI well-formedness rule |
-| Valid learned-baseline set + omitted prior journal where no usable prior history remains | `history-unavailable` | 0 | `pending` preserved | §1 row 7; §3 all other verdicts preserve |
+| Valid learned-baseline set + omitted or empty prior journal where no usable prior history remains | `history-unavailable` | 0 | `pending` preserved | §1 row 7; §3 all other verdicts preserve |
 | Valid set + `--reset-baseline` (with or without an existing baseline) | reset confirmation | 0 | baseline and `pending` removed | §1 row 1; §3 reset contract |
 
 Boot-ID pairing is deliberately represented twice: real inventories use compact 32-hex

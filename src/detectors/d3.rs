@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONTRACT: DetectorContract = DetectorContract {
     detector_id: "D3",
-    rule_version: "d3.1",
+    rule_version: "d3.2",
     error_prefix: "D3",
 };
 pub const SMU_UNRESPONSIVE_MIN: usize = 3;
@@ -281,6 +281,9 @@ pub struct D3Input {
     pub current_boot_id: String,
     pub boot_inventory: Option<BootInventory>,
     pub current_journal: Option<String>,
+    pub prior_kernel: Option<String>,
+    /// The kernel excerpt reached the byte limit before it could retain every record.
+    pub prior_kernel_bounded: bool,
     pub prior_tail: Option<String>,
     /// Set before combining independently journal-ordered prior sources.  A
     /// merged stream is evidence, not an authority on either source's order.
@@ -379,19 +382,19 @@ fn cli_outcome(options: CliOptions) -> Result<Outcome, String> {
             .map(parse_boot_inventory)
             .transpose()?;
         let mut collection_missing = Vec::new();
-        let current_journal = read_offline_journal_option(
+        let (current_journal, _) = read_offline_journal_option(
             options.journal_current.as_deref(),
             false,
             "same-boot journal",
             &mut collection_missing,
         )?;
-        let prior_kernel = read_offline_journal_option(
+        let (prior_kernel, prior_kernel_bounded) = read_offline_journal_option(
             options.journal_prior_kernel.as_deref(),
             true,
             "prior boot kernel journal",
             &mut collection_missing,
         )?;
-        let prior_tail = read_offline_journal_option(
+        let (prior_tail, _) = read_offline_journal_option(
             options.journal_prior_tail.as_deref(),
             false,
             "prior boot journal tail",
@@ -420,10 +423,9 @@ fn cli_outcome(options: CliOptions) -> Result<Outcome, String> {
                 current_boot_id,
                 boot_inventory,
                 current_journal,
-                // The full end-tail is authoritative for the end timestamp. A
-                // supplied kernel excerpt can add precursor lines without
-                // changing which entry defines the tail's end.
-                prior_tail: combine_prior(prior_kernel, prior_tail),
+                prior_kernel,
+                prior_kernel_bounded,
+                prior_tail,
                 prior_timing_unreliable,
                 collection_missing,
                 host: options.host,
@@ -435,15 +437,15 @@ fn cli_outcome(options: CliOptions) -> Result<Outcome, String> {
     live_outcome(operation, state_file, options.host)
 }
 
-fn combine_prior(kernel: Option<String>, tail: Option<String>) -> Option<String> {
+fn combine_prior(kernel: Option<&str>, tail: Option<&str>) -> Option<String> {
     match (kernel, tail) {
         (_, None) => None,
-        (None, Some(tail)) => Some(tail),
+        (None, Some(tail)) => Some(tail.into()),
         (Some(kernel), Some(tail)) => {
             // Cross-source overlap is deduplicated, but repeated records in
             // either authoritative source remain repeated evidence.
-            let kernel_records = journal_records(&kernel);
-            let tail_records = journal_records(&tail);
+            let kernel_records = journal_records(kernel);
+            let tail_records = journal_records(tail);
             let mut kernel_counts: HashMap<String, usize> = HashMap::new();
             for record in &kernel_records {
                 *kernel_counts.entry(record.text.clone()).or_insert(0usize) += 1;
@@ -552,9 +554,9 @@ fn read_offline_journal_option(
     retain_start: bool,
     label: &str,
     missing: &mut Vec<String>,
-) -> Result<Option<String>, String> {
+) -> Result<(Option<String>, bool), String> {
     let Some(path) = path else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
@@ -576,7 +578,7 @@ fn read_offline_journal_option(
         missing.push(format!(
             "{label} unavailable: journalctl reported no entries"
         ));
-        return Ok(None);
+        return Ok((None, false));
     }
     let was_truncated = source.len() > JOURNAL_LIMIT;
     let bounded = if retain_start {
@@ -585,9 +587,12 @@ fn read_offline_journal_option(
         bounded_end(&source)
     };
     if was_truncated {
-        missing.push(format!("{label} was bounded to the D3 journal read limit"));
+        let direction = if retain_start { "later" } else { "earlier" };
+        missing.push(format!(
+            "{label}: bounded to the D3 journal read limit; {direction} records may be missing"
+        ));
     }
-    Ok(Some(bounded))
+    Ok((Some(bounded), was_truncated))
 }
 
 #[derive(Debug)]
@@ -705,7 +710,7 @@ fn validate_journal_window(
 }
 
 fn journal_has_no_entries(value: &str) -> bool {
-    value.trim() == "-- No entries --"
+    matches!(value.trim(), "" | "-- No entries --")
 }
 
 #[cfg(target_os = "linux")]
@@ -738,8 +743,9 @@ fn live_outcome(
         }
     };
     let mut current_journal = None;
+    let mut prior_kernel = None;
+    let mut prior_kernel_bounded = false;
     let mut prior_tail = None;
-    let mut prior_timing_unreliable = false;
     // Journal failures are deliberately non-fatal: sysfs remains authoritative.
     match journal_command(&["--boot", &current_boot_id, "-k"]) {
         Ok(value) if journal_has_no_entries(&value) => collection_missing
@@ -754,49 +760,50 @@ fn live_outcome(
         .as_ref()
         .and_then(|value| prior_for(value, &current_boot_id))
     {
-        match (
-            journal_command(&["--boot", &prior, "-k"]),
-            journal_tail(&prior),
-        ) {
-            (Ok(kernel), Ok(tail)) => {
-                let kernel = if journal_has_no_entries(&kernel) {
-                    collection_missing.push(
-                        "prior boot kernel journal unavailable: journalctl reported no entries"
-                            .into(),
-                    );
-                    None
-                } else {
-                    Some(kernel)
-                };
-                let tail = if journal_has_no_entries(&tail) {
-                    collection_missing.push(
-                        "prior boot journal tail unavailable: journalctl reported no entries"
-                            .into(),
-                    );
-                    None
-                } else {
-                    Some(tail)
-                };
-                prior_timing_unreliable = kernel
-                    .as_deref()
-                    .is_some_and(journal_timestamps_non_monotonic)
-                    || tail
-                        .as_deref()
-                        .is_some_and(journal_timestamps_non_monotonic);
-                prior_tail = combine_prior(kernel, tail);
+        for kernel in [true, false] {
+            let (result, label, destination) = if kernel {
+                (
+                    journal_command_bounded(&["--boot", &prior, "-k"], false),
+                    "prior boot kernel journal",
+                    &mut prior_kernel,
+                )
+            } else {
+                (
+                    journal_tail(&prior, prior_kernel.is_some() && !prior_kernel_bounded),
+                    "prior boot journal tail",
+                    &mut prior_tail,
+                )
+            };
+            match result {
+                Ok((text, _)) if journal_has_no_entries(&text) => {
+                    collection_missing.push(format!(
+                        "{label} unavailable: journalctl reported no entries"
+                    ));
+                }
+                Ok((text, bounded)) => {
+                    if kernel {
+                        prior_kernel_bounded = bounded;
+                    }
+                    if bounded {
+                        collection_missing.push(format!(
+                            "{label}: bounded at the end of the boot; earlier records may be missing"
+                        ));
+                    }
+                    *destination = Some(text);
+                }
+                Err(error) => collection_missing.push(redacted_collection_failure(
+                    format!("{label} unavailable: {error}"),
+                    host.as_deref(),
+                )),
             }
-            (kernel, tail) => collection_missing.push(redacted_collection_failure(
-                format!(
-                    "prior boot journal unavailable: {}{}",
-                    kernel.err().unwrap_or_default(),
-                    tail.err()
-                        .map(|error| format!(" {error}"))
-                        .unwrap_or_default()
-                ),
-                host.as_deref(),
-            )),
         }
     }
+    let prior_timing_unreliable = prior_kernel
+        .as_deref()
+        .is_some_and(journal_timestamps_non_monotonic)
+        || prior_tail
+            .as_deref()
+            .is_some_and(journal_timestamps_non_monotonic);
     run(
         D3Input {
             platform: Platform::Linux,
@@ -804,6 +811,8 @@ fn live_outcome(
             current_boot_id,
             boot_inventory: inventory,
             current_journal,
+            prior_kernel,
+            prior_kernel_bounded,
             prior_tail,
             prior_timing_unreliable,
             collection_missing,
@@ -885,16 +894,11 @@ fn collect_sysfs_snapshot(boot_id: &str) -> Result<PciSnapshot, String> {
 
 #[cfg(target_os = "linux")]
 fn journal_command(extra: &[&str]) -> Result<String, String> {
-    journal_command_bounded(extra, false)
+    journal_command_bounded(extra, false).map(|(text, _)| text)
 }
 
 #[cfg(target_os = "linux")]
-fn journal_command_start(extra: &[&str]) -> Result<String, String> {
-    journal_command_bounded(extra, true)
-}
-
-#[cfg(target_os = "linux")]
-fn journal_command_bounded(extra: &[&str], retain_start: bool) -> Result<String, String> {
+fn journal_command_bounded(extra: &[&str], retain_start: bool) -> Result<(String, bool), String> {
     let mut args = vec!["--no-pager", "-o", "short-iso-precise"];
     args.extend_from_slice(extra);
     command_bounded("journalctl", &args, JOURNAL_TIMEOUT, retain_start)
@@ -906,7 +910,7 @@ fn command_bounded(
     args: &[&str],
     timeout: Duration,
     retain_start: bool,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let mut child = Command::new(command)
         .args(args)
         .env("LC_ALL", "C")
@@ -965,18 +969,39 @@ fn command_bounded(
         return Err(format!("{command} wrote stderr: {}", truncate(&stderr)));
     }
     let text = String::from_utf8_lossy(&stdout).into_owned();
-    if retain_start {
-        Ok(bounded_start(&text))
+    let bounded = text.len() > JOURNAL_LIMIT;
+    let text = if retain_start {
+        bounded_start(&text)
     } else {
-        Ok(bounded_end(&text))
-    }
+        bounded_end(&text)
+    };
+    Ok((text, bounded))
 }
 
 #[cfg(target_os = "linux")]
-fn journal_tail(boot_id: &str) -> Result<String, String> {
+const JOURNAL_TAIL_ENTRY_LIMIT: usize = 2048;
+
+#[cfg(target_os = "linux")]
+fn tail_entry_cap_is_missing(journal: &str, kernel_complete: bool) -> bool {
+    !kernel_complete
+        && journal.lines().filter_map(parse_journal_line).count() == JOURNAL_TAIL_ENTRY_LIMIT
+}
+
+#[cfg(target_os = "linux")]
+fn journal_tail(boot_id: &str, kernel_complete: bool) -> Result<(String, bool), String> {
     // --reverse starts at the boot's final entry. We retain an end-oriented
     // window, then restore chronological order for the core parser.
-    let reversed = journal_command_start(&["--boot", boot_id, "--reverse", "-n", "2048"])?;
+    let (reversed, byte_bounded) = journal_command_bounded(
+        &[
+            "--boot",
+            boot_id,
+            "--reverse",
+            "-n",
+            &JOURNAL_TAIL_ENTRY_LIMIT.to_string(),
+        ],
+        true,
+    )?;
+    let entry_bounded = tail_entry_cap_is_missing(&reversed, kernel_complete);
     let mut lines: Vec<&str> = reversed.lines().collect();
     let terminal = lines
         .first()
@@ -989,7 +1014,7 @@ fn journal_tail(boot_id: &str) -> Result<String, String> {
         return Err("journal tail does not reach this boot's final inventory entry".into());
     }
     lines.reverse();
-    Ok(lines.join("\n"))
+    Ok((lines.join("\n"), byte_bounded || entry_bounded))
 }
 
 fn bounded_end(value: &str) -> String {
@@ -1192,6 +1217,8 @@ fn validate_state(state: &D3State) -> Result<(), String> {
     Ok(())
 }
 
+const HARDWARE_SAFETY: &str = "Before touching hardware, shut down, switch off at the power supply, and unplug from the wall. Never mix cables from different power supplies.";
+
 fn evaluate(input: &D3Input, state: &mut D3State) -> Result<Outcome, String> {
     let Some(baseline) = state.baseline.as_ref() else {
         return diagnosis(
@@ -1238,6 +1265,33 @@ fn evaluate(input: &D3Input, state: &mut D3State) -> Result<Outcome, String> {
         state.pending = None;
         return diagnosis(Disposition::Finding, "hardware-changed", 0.95, "Authoritative PCI identity differs from the learned slot baseline.", vec![format!("PCI identity observation: {detail}"), format!("baseline slot: {} [{}:{}]", baseline.slot, baseline.vendor, baseline.device)], "The current PCI topology is most consistent with an intentional or physical hardware/topology change, not a GPU power-state latch.", vec!["Verify the installed device and re-learn the baseline if this change is intentional.".into()], "The expected identity at the learned BDF on a later snapshot would falsify the topology-change interpretation.", vec!["Current PCI snapshot only; it does not establish why the topology changed.".into()], "A transient enumeration problem remains possible but is less consistent with the observed identity change.", input.host.clone());
     }
+    let prior = input
+        .boot_inventory
+        .as_ref()
+        .and_then(|inventory| prior_for(inventory, &input.snapshot.boot_id));
+    let prior_tail = input
+        .prior_tail
+        .as_deref()
+        .filter(|tail| !journal_has_no_entries(tail));
+    let prior_kernel = input
+        .prior_kernel
+        .as_deref()
+        .filter(|kernel| !journal_has_no_entries(kernel));
+    // The precursor needs the tail to establish the end of the boot. A
+    // kernel-only excerpt can still establish a positive access or recovery report.
+    let combined = prior_kernel
+        .zip(prior_tail)
+        .and_then(|(kernel, tail)| combine_prior(Some(kernel), Some(tail)));
+    let precursor_tail = combined.as_deref().or(prior_tail);
+    let (access, recovery) = prior
+        .as_ref()
+        .and(precursor_tail.or(prior_kernel))
+        .map_or((None, None), |journal| {
+            prior_card_evidence(journal, &baseline.slot)
+        });
+    let prior_card_boot = prior
+        .as_deref()
+        .filter(|_| access.is_some() || recovery.is_some());
     if matching.is_empty() && at_slot.is_none_or(|device| device.is_bridge()) {
         let corroborated = input
             .current_journal
@@ -1252,7 +1306,7 @@ fn evaluate(input: &D3Input, state: &mut D3State) -> Result<Outcome, String> {
             missing.push("same-boot journal evidence unavailable".into());
         }
         let confidence = if corroborated { 0.95 } else { 0.72 };
-        let evidence = if corroborated {
+        let mut evidence = if corroborated {
             vec![
                 format!(
                     "expected identity [{}:{}] absent from complete PCI snapshot",
@@ -1276,51 +1330,138 @@ fn evaluate(input: &D3Input, state: &mut D3State) -> Result<Outcome, String> {
                 format!("expected BDF {} is empty or bridge-class", baseline.slot),
             ]
         };
+        if let Some(prior_id) = prior_card_boot {
+            evidence.push(format!("prior boot: {prior_id}"));
+            evidence.extend(access.into_iter().chain(recovery));
+        }
         state.pending = Some(PendingFinding {
             verdict: "bus-absent".into(),
             observation_boot_id: input.snapshot.boot_id.clone(),
             observed_at: now(),
         });
-        return diagnosis(Disposition::Finding, "bus-absent", confidence, if corroborated { "Authoritative absence is corroborated by same-boot upstream link evidence." } else { "Authoritative PCI absence is observed; same-boot link corroboration is unavailable." }, evidence, "The observed absence is most consistent with a GPU enumeration failure; the underlying cause remains undetermined without stronger corroboration.", vec!["Shut down fully and perform a PSU power-drain before retrying; inspect slot seating if the issue recurs.".into()], "The expected GPU identity present at the learned BDF on a fresh boot would falsify the absence finding.", missing, "A loose card, failed device, or deliberate hardware removal is an alternative to a power-state latch.", input.host.clone());
+        return diagnosis(Disposition::Finding, "bus-absent", confidence, if corroborated { "Authoritative absence is corroborated by same-boot upstream link evidence." } else { "Authoritative PCI absence is observed; same-boot link corroboration is unavailable." }, evidence, "The observed absence is most consistent with a GPU enumeration failure; the underlying cause remains undetermined without stronger corroboration.", vec!["Shut down fully and perform a PSU power-drain before retrying; inspect slot seating if the issue recurs.".into(), HARDWARE_SAFETY.into()], "The expected GPU identity present at the learned BDF on a fresh boot would falsify the absence finding.", missing, "A loose card, failed device, or deliberate hardware removal is an alternative to a power-state latch.", input.host.clone());
     }
-    let prior = input
-        .boot_inventory
+    let earlier_absence = state
+        .pending
         .as_ref()
-        .and_then(|inventory| prior_for(inventory, &input.snapshot.boot_id));
+        .filter(|pending| pending.observation_boot_id != input.snapshot.boot_id)
+        .map(|pending| {
+            format!(
+                "earlier bus absence recorded at {} (boot {}); the pending record is retained",
+                pending.observed_at, pending.observation_boot_id
+            )
+        });
     let mut precursor_missing = Vec::new();
-    if let (Some(prior_id), Some(tail)) = (prior.as_deref(), input.prior_tail.as_deref()) {
-        if !journal_has_no_entries(tail) {
-            let mut precursor = precursor(tail, baseline);
-            precursor.timing_unreliable |= input.prior_timing_unreliable;
-            precursor.fires &= !precursor.timing_unreliable;
-            if precursor.timing_unreliable {
-                precursor_missing.push(
-                "prior boot timestamps are non-monotonic in the evaluated window; timing evidence is unreliable"
-                    .into(),
-            );
-            }
-            if precursor.suppressed {
-                precursor_missing.push(
-                "prior boot journal contains printk suppressed-record markers; precursor confidence is degraded"
-                    .into(),
-            );
-            }
-            if precursor.fires {
-                let mut missing = precursor_missing;
-                if precursor.truncated {
-                    missing.push(
-                        "prior boot tail appears truncated; shutdown completion is unavailable"
-                            .into(),
-                    );
-                }
-                let confidence = if precursor.truncated || precursor.suppressed {
-                    0.76
-                } else {
-                    0.88
-                };
-                return diagnosis(Disposition::Finding, "precursor-warning", confidence, "AMD/amdgpu d3.1 compound precursor thresholds were met on the baseline BDF in the trailing 900-second window.", vec![format!("prior boot: {prior_id}"), format!("baseline BDF {}: SMU-unresponsive={} (minimum {}), reset-attempts={} (minimum {})", baseline.slot, precursor.smu, SMU_UNRESPONSIVE_MIN, precursor.resets, RESET_ATTEMPT_MIN)], "The prior boot evidence is most consistent with an AMD GPU reset/SMU precursor; it does not establish a later boot failure.", vec!["Avoid a warm reboot if the GPU becomes unavailable; capture journal evidence and use a full power drain if needed.".into()], "A later complete prior-boot journal with recovery after every reset would falsify the terminal-failure condition.", missing, "A driver-only recovery event without a power-state latch remains the nearest alternative.", input.host.clone());
-            }
+    if let (Some(prior_id), Some(tail)) = (prior.as_deref(), precursor_tail) {
+        let mut precursor = precursor(tail, baseline);
+        precursor.timing_unreliable |= input.prior_timing_unreliable;
+        precursor.fires &= !precursor.timing_unreliable;
+        if precursor.timing_unreliable {
+            precursor_missing.push(
+            "prior boot timestamps are non-monotonic in the evaluated window; timing evidence is unreliable"
+                .into(),
+        );
         }
+        if precursor.suppressed {
+            precursor_missing.push(
+            "prior boot journal contains printk suppressed-record markers; precursor confidence is degraded"
+                .into(),
+        );
+        }
+        if precursor.fires {
+            let mut missing = precursor_missing;
+            if precursor.truncated {
+                missing.push(
+                    "prior boot tail appears truncated; shutdown completion is unavailable".into(),
+                );
+            }
+            let confidence = if precursor.truncated || precursor.suppressed {
+                0.76
+            } else {
+                0.88
+            };
+            let mut evidence = vec![
+                format!("prior boot: {prior_id}"),
+                format!(
+                    "baseline BDF {}: SMU-unresponsive={} (minimum {}), reset-attempts={} (minimum {})",
+                    baseline.slot, precursor.smu, SMU_UNRESPONSIVE_MIN, precursor.resets, RESET_ATTEMPT_MIN
+                ),
+            ];
+            evidence.extend(access.into_iter().chain(recovery).chain(earlier_absence));
+            return diagnosis(Disposition::Finding, "precursor-warning", confidence, "AMD/amdgpu d3.1 compound precursor thresholds were met on the baseline BDF in the trailing 900-second window.", evidence, "The prior boot evidence is most consistent with an AMD GPU reset/SMU precursor; it does not establish a later boot failure.", vec!["Avoid a warm reboot if the GPU becomes unavailable; capture journal evidence and use a full power drain if needed.".into()], "A later complete prior-boot journal with recovery after every reset would falsify the terminal-failure condition.", missing, "A driver-only recovery event without a power-state latch remains the nearest alternative.", input.host.clone());
+        }
+    }
+    if let Some(prior_id) = prior_card_boot {
+        let (verdict, confidence, confidence_basis, plain, falsifier, alternative) = if let Some(
+            report,
+        ) = &access
+        {
+            let (confidence, basis) = if recovery.is_some() {
+                (0.95, "The kernel reported a PCI access failure on this card, and amdgpu reported recovery failure on the learned function in the same boot.")
+            } else {
+                (
+                    0.85,
+                    "The kernel reported a PCI access failure on this card.",
+                )
+            };
+            let sound = if report.contains(".1 reported ") && !report.contains(&baseline.slot) {
+                " That address is usually the card's sound part."
+            } else {
+                ""
+            };
+            let outlook = if recovery.is_some() {
+                "The driver also reported that it could not restart the card."
+            } else {
+                "Sleep and wake or unplugging an external card can also produce an access report. This report alone does not establish a fault that needs fixing."
+            };
+            (
+                    "card-lost-prior-boot",
+                    confidence,
+                    basis,
+                    format!("Previous boot report at {report}.{sound} The system lists the card now. This check does not test whether it answers. The log cannot distinguish cabling, seating, the power supply, the card, firmware or the driver. Any later power-saving message does not show a cause. {outlook}"),
+                    "A verified boot or PCI address mismatch would invalidate the attribution of the access report to this card on the previous boot.",
+                    "A transient access failure, including during a power-state transition, could produce the report without the whole card staying off the bus.",
+                )
+        } else {
+            let report = recovery.as_deref().expect("checked for a recovery report");
+            (
+                    "gpu-recovery-failed-prior-boot",
+                    0.80,
+                    "amdgpu reported recovery failure on the learned function in the paired prior boot.",
+                    format!("Previous boot report at {report}. The driver reported that it could not restart the card. The retained log does not show whether the card had stopped answering. The system lists the card now. This check does not test whether it answers."),
+                    "A verified boot or PCI address mismatch would invalidate the attribution of the recovery report to this card on the previous boot.",
+                    "The driver can fail to restart the card while the card still answers PCI accesses.",
+                )
+        };
+        let mut evidence = vec![
+            format!("prior boot: {prior_id}"),
+            format!(
+                "the system lists the learned GPU identity at {}",
+                baseline.slot
+            ),
+        ];
+        evidence.extend(access.into_iter().chain(recovery).chain(earlier_absence));
+        if prior_tail.is_none() {
+            precursor_missing.push(
+                "prior boot journal tail unavailable; the kernel excerpt may omit records".into(),
+            );
+        }
+        return diagnosis(
+            Disposition::Finding,
+            verdict,
+            confidence,
+            confidence_basis,
+            evidence,
+            &plain,
+            vec![
+                "Change one thing at a time and play again.".into(),
+                HARDWARE_SAFETY.into(),
+            ],
+            falsifier,
+            precursor_missing,
+            alternative,
+            input.host.clone(),
+        );
     }
     if let Some(pending) = state.pending.clone() {
         if pending.observation_boot_id != input.snapshot.boot_id {
@@ -1328,30 +1469,43 @@ fn evaluate(input: &D3Input, state: &mut D3State) -> Result<Outcome, String> {
             return diagnosis(Disposition::NonFinding, "recovered", 0.9, "The learned GPU identity is present and a pending bus-absence was recorded on an earlier boot.", vec![format!("current boot: {}", input.snapshot.boot_id), format!("consumed pending {} from boot {}", pending.verdict, pending.observation_boot_id)], "The GPU is present now; this is most consistent with recovery from the earlier observed enumeration absence.", vec!["Keep the baseline and retain future journal evidence if the symptom returns.".into()], "A repeated absence at the learned BDF would falsify the recovery observation.", vec![], "The earlier fault may have been transient rather than a power-state latch.", input.host.clone());
         }
     }
-    if prior.is_none()
-        || input.prior_tail.is_none()
-        || input
-            .prior_tail
-            .as_deref()
-            .is_some_and(journal_has_no_entries)
-    {
+    if prior.is_none() || prior_tail.is_none() {
         let mut missing = vec!["usable paired prior Linux boot history unavailable".into()];
-        if input.prior_tail.is_none()
-            || input
-                .prior_tail
-                .as_deref()
-                .is_some_and(journal_has_no_entries)
-        {
+        if prior_tail.is_none() {
             missing.push("prior boot journal tail unavailable".into());
         }
-        return diagnosis(Disposition::NonFinding, "history-unavailable", 0.8, "The learned GPU identity is present, but prior-boot precursor history is unavailable.", vec![format!("baseline identity present at {}", baseline.slot)], "The GPU is present; D3 cannot make a prior-boot precursor claim because history is unavailable.", vec!["Retain journal history across boots for precursor analysis.".into()], "A paired prior boot journal would permit precursor analysis.", missing, "A precursor could have occurred but cannot be assessed from the available history.", input.host.clone());
+        return diagnosis(
+            Disposition::NonFinding,
+            "history-unavailable",
+            0.8,
+            "The learned GPU identity is present, but paired prior-boot history is unavailable or incomplete.",
+            vec![format!("baseline identity present at {}", baseline.slot)],
+            "The GPU is present. D3 lacks the history it needs to check the previous boot fully.",
+            vec!["Retain journal history across boots for comparison.".into()],
+            "A usable paired prior-boot journal tail would permit the prior-boot checks.",
+            missing,
+            "The previous boot may have had a report that is outside the available history.",
+            input.host.clone(),
+        );
     }
-    let confidence = if precursor_missing.is_empty() {
+    let confidence = if precursor_missing.is_empty() && !input.prior_kernel_bounded {
         0.92
     } else {
         0.76
     };
-    diagnosis(Disposition::NonFinding, "ok", confidence, "The learned GPU identity is present and no d3.1 precursor matched on the paired prior boot.", vec![format!("baseline identity present at {}", baseline.slot)], "The available evidence is most consistent with normal GPU enumeration for this boot.", vec!["No corrective action is indicated; retain journal history for future comparisons.".into()], "An authoritative future snapshot with the identity absent would falsify this observation.", precursor_missing, "A failure outside the collected evidence window remains possible.", input.host.clone())
+    diagnosis(
+        Disposition::NonFinding,
+        "ok",
+        confidence,
+        "The learned GPU identity is present and no D3 pattern matched the available, paired prior-boot journal records.",
+        vec![format!("baseline identity present at {}", baseline.slot)],
+        "The system lists the card now. This check does not test whether it answers. The available log from the previous boot contains no pattern that matched this check.",
+        vec!["Retain journal history for future comparisons.".into()],
+        "An authoritative snapshot for this boot showing a different PCI identity, or a matching record in the paired prior-boot log, would change this result.",
+        precursor_missing,
+        "A failure outside the retained log or without one of the checked patterns remains possible.",
+        input.host.clone(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // Converts immediately into the shared named field API below.
@@ -1517,16 +1671,65 @@ fn fold_journal_records(value: &str) -> Vec<(DateTime<FixedOffset>, String)> {
     records
 }
 
-fn kernel_amdgpu_record(record: &str, bdf: &str) -> bool {
-    let Some((_, transport_and_message)) = record.split_once(' ') else {
-        return false;
-    };
-    let Some(message) = transport_and_message.strip_prefix("kernel:") else {
-        return false;
-    };
-    let prefix = format!("amdgpu {bdf}:");
-    message.trim_start().starts_with(&prefix)
+fn prior_card_evidence(journal: &str, baseline_slot: &str) -> (Option<String>, Option<String>) {
+    let (card, _) = baseline_slot
+        .rsplit_once('.')
+        .expect("validated baseline BDF");
+    let mut access = None;
+    let mut recovery = None;
+    for (time, record) in journal.lines().filter_map(parse_journal_line) {
+        let Some((driver, device_message)) =
+            kernel_message(record).and_then(|message| message.split_once(' '))
+        else {
+            continue;
+        };
+        let Some((slot, message)) = device_message.split_once(": ") else {
+            continue;
+        };
+        let Some((device, function)) = slot.rsplit_once('.') else {
+            continue;
+        };
+        if device != card || !matches!(function.as_bytes(), [b'0'..=b'7']) {
+            continue;
+        }
+        let message = message.strip_prefix("amdgpu: ").unwrap_or(message);
+        let message = message.trim_end().trim_end_matches(['!', '.']);
+        let baseline_amdgpu = driver == "amdgpu" && slot == baseline_slot;
+        let inaccessible =
+            message == "device inaccessible" || message.ends_with(" device inaccessible");
+        if access.is_none() && inaccessible {
+            access = Some(format!("{time}: {slot} reported device inaccessible"));
+        } else if access.is_none() && baseline_amdgpu && message == "device lost from bus" {
+            access = Some(format!(
+                "{time}: amdgpu {slot} reported device lost from bus"
+            ));
+        }
+        if recovery.is_none()
+            && baseline_amdgpu
+            && matches!(
+                message,
+                "GPU Recovery Failed: -19" | "GPU reset end with ret = -19"
+            )
+        {
+            recovery = Some(format!("{time}: amdgpu {slot} reported {message}"));
+        }
+        if access.is_some() && recovery.is_some() {
+            break;
+        }
+    }
+    (access, recovery)
 }
+
+fn kernel_message(record: &str) -> Option<&str> {
+    let (_, transport_and_message) = record.split_once(' ')?;
+    Some(transport_and_message.strip_prefix("kernel:")?.trim_start())
+}
+
+fn kernel_amdgpu_record(record: &str, bdf: &str) -> bool {
+    let prefix = format!("amdgpu {bdf}:");
+    kernel_message(record).is_some_and(|message| message.starts_with(&prefix))
+}
+
 fn link_down_for(journal: &str, upstream: Option<&str>) -> bool {
     journal.lines().any(|line| {
         (line.contains("Link Down")
@@ -1794,13 +1997,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn command_bounded_drains_large_stdout_before_exit() {
-        let output = command_bounded(
+        let (output, bounded) = command_bounded(
             "sh",
             &["-c", "head -c 2000000 /dev/zero | tr '\\0' a"],
             Duration::from_secs(2),
             false,
         )
         .expect("large stdout command should complete");
+        assert!(bounded);
         assert_eq!(output.len(), JOURNAL_LIMIT);
         assert!(output.bytes().all(|byte| byte == b'a'));
     }
@@ -1826,6 +2030,8 @@ mod tests {
             snapshot,
             boot_inventory: inventory.map(|value| parse_boot_inventory(value).unwrap()),
             current_journal: None,
+            prior_kernel: None,
+            prior_kernel_bounded: false,
             prior_tail: tail.map(str::to_owned),
             prior_timing_unreliable: false,
             collection_missing: vec![],
@@ -1859,6 +2065,239 @@ mod tests {
             "baseline-learned"
         );
     }
+    const CARD_LOSS_TAIL: &str =
+        include_str!("../../fixtures/d3/synthetic/card-lost-prior-tail.log");
+    const CLEAN_TAIL: &str = include_str!("../../fixtures/d3/synthetic/clean-tail-prior-tail.log");
+    const BUS_LOSS: &str =
+        "2026-07-21T23:15:00+00:00 host kernel: amdgpu 0000:03:00.0: amdgpu: device lost from bus!";
+
+    fn learned_state() -> D3State {
+        let snapshot = parse_pci_snapshot(HEALTHY).unwrap();
+        let card = snapshot
+            .devices
+            .iter()
+            .find(|device| device.bdf == "0000:03:00.0")
+            .unwrap();
+        D3State {
+            baseline: Some(baseline_from(card, &snapshot.boot_id)),
+            ..D3State::empty()
+        }
+    }
+
+    fn diagnose_prior_tail(tail: &str) -> Box<Diagnosis> {
+        let observation = input(HEALTHY, Some(PRECURSOR_INVENTORY), Some(tail));
+        diagnosis(evaluate(&observation, &mut learned_state()).unwrap())
+    }
+
+    #[test]
+    fn healthy_prior_log_ok_describes_only_present_card_and_checked_patterns() {
+        let result = diagnose_prior_tail(CLEAN_TAIL);
+        assert_eq!(result.verdict, "ok");
+        assert_eq!(
+            result.plain_language,
+            "The system lists the card now. This check does not test whether it answers. The available log from the previous boot contains no pattern that matched this check."
+        );
+        assert_eq!(
+            result.suggested_fixes,
+            vec!["Retain journal history for future comparisons."]
+        );
+    }
+
+    #[test]
+    fn prior_card_loss_names_and_preserves_a_pending_bus_absence() {
+        let mut state = learned_state();
+        let absent = input(ABSENT, Some(INVENTORY), None);
+        assert_eq!(
+            verdict(evaluate(&absent, &mut state).unwrap()),
+            "bus-absent"
+        );
+        let pending = state.pending.clone().unwrap();
+        let recovery_only = CARD_LOSS_TAIL
+            .lines()
+            .filter(|line| !line.contains("device inaccessible"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pending_boot = format!("boot {}", pending.observation_boot_id);
+        for (tail, expected) in [
+            (CARD_LOSS_TAIL, "card-lost-prior-boot"),
+            (recovery_only.as_str(), "gpu-recovery-failed-prior-boot"),
+        ] {
+            let observation = input(HEALTHY, Some(PRECURSOR_INVENTORY), Some(tail));
+            let result = diagnosis(evaluate(&observation, &mut state).unwrap());
+            assert_eq!(result.verdict, expected);
+            assert!(result
+                .evidence
+                .iter()
+                .any(|item| item.contains(pending_boot.as_str())));
+            assert_eq!(state.pending.as_ref(), Some(&pending));
+        }
+
+        let without_loss = input(HEALTHY, Some(PRECURSOR_INVENTORY), Some(CLEAN_TAIL));
+        assert_eq!(
+            verdict(evaluate(&without_loss, &mut state).unwrap()),
+            "recovered"
+        );
+        assert_eq!(state.pending, None);
+        assert_eq!(verdict(evaluate(&without_loss, &mut state).unwrap()), "ok");
+    }
+
+    #[test]
+    fn prior_card_loss_rejects_other_slots_and_non_kernel_records() {
+        for slot in ["0001:03:00", "0000:04:00", "0000:03:01"] {
+            let tail = CARD_LOSS_TAIL.replace("0000:03:00", slot);
+            assert_eq!(diagnose_prior_tail(&tail).verdict, "ok", "{slot}");
+        }
+        let userspace = CARD_LOSS_TAIL.replace("kernel:", "app[1]:");
+        assert_eq!(diagnose_prior_tail(&userspace).verdict, "ok");
+        let wrong_function = BUS_LOSS.replace("03:00.0", "03:00.1");
+        assert_eq!(diagnose_prior_tail(&wrong_function).verdict, "ok");
+    }
+
+    #[test]
+    fn prior_card_loss_ignores_the_second_amd_card_in_the_snapshot() {
+        let second_card = CARD_LOSS_TAIL.replace("0000:03:00", "0000:7b:00");
+        assert_eq!(diagnose_prior_tail(&second_card).verdict, "ok");
+
+        let result = diagnose_prior_tail(&format!("{BUS_LOSS}\n{second_card}"));
+        assert_eq!(result.verdict, "card-lost-prior-boot");
+        assert!(result.evidence.iter().all(|item| !item.contains("7b:00")));
+        assert!(result
+            .evidence
+            .iter()
+            .any(|item| item.contains("device lost from bus")));
+        assert!(result.confidence < diagnose_prior_tail(CARD_LOSS_TAIL).confidence);
+    }
+
+    #[test]
+    fn prior_gpu_recovery_failure_alone_does_not_establish_card_loss() {
+        let tail = CARD_LOSS_TAIL
+            .lines()
+            .filter(|line| !line.contains("device inaccessible"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = diagnose_prior_tail(&tail);
+        assert_eq!(result.verdict, "gpu-recovery-failed-prior-boot");
+        assert!(result
+            .plain_language
+            .contains("whether the card had stopped answering"));
+        let access_only = diagnose_prior_tail(BUS_LOSS);
+        assert!(result.confidence < access_only.confidence);
+        assert_eq!(result.suggested_fixes, access_only.suggested_fixes);
+    }
+
+    #[test]
+    fn prior_card_loss_well_before_the_end_of_the_boot_counts() {
+        let tail = format!(
+            "{BUS_LOSS}\n2026-07-22T03:59:30+00:00 host systemd[1]: Reached target Shutdown."
+        );
+        let result = diagnose_prior_tail(&tail);
+        assert_eq!(result.verdict, "card-lost-prior-boot");
+        assert!(result.evidence.iter().any(|item| item.contains("23:15:00")));
+    }
+
+    #[test]
+    fn prior_sound_function_inaccessibility_is_sufficient() {
+        let sound_only = CARD_LOSS_TAIL
+            .lines()
+            .find(|line| line.contains("device inaccessible"))
+            .unwrap();
+        let result = diagnose_prior_tail(sound_only);
+        assert_eq!(result.verdict, "card-lost-prior-boot");
+        assert!(result.evidence.iter().any(|item| item.contains("03:00.1")));
+        assert!(result.plain_language.contains("23:16:46"));
+        assert!(result.plain_language.contains("device inaccessible"));
+        assert!(result
+            .plain_language
+            .contains("Any later power-saving message"));
+        assert!(result
+            .plain_language
+            .contains("unplugging an external card"));
+        assert!(result
+            .plain_language
+            .contains("This check does not test whether it answers"));
+        assert!(result.confidence < diagnose_prior_tail(CARD_LOSS_TAIL).confidence);
+    }
+
+    #[test]
+    fn prior_card_loss_reassures_only_without_a_failed_restart() {
+        let failed = diagnose_prior_tail(CARD_LOSS_TAIL);
+        let text = &failed.plain_language;
+        assert!(!text.contains("does not establish a fault"));
+        assert!(text.contains("could not restart the card"));
+        assert!(text.contains("03:00.1"));
+        assert!(text.contains("usually the card's sound part"));
+
+        let restarted = CARD_LOSS_TAIL
+            .lines()
+            .filter(|line| !line.contains("Recovery Failed"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("ret = -19", "ret = 0");
+        let worked = diagnose_prior_tail(&restarted);
+        assert_eq!(worked.verdict, "card-lost-prior-boot");
+        let text = &worked.plain_language;
+        assert!(text.contains("does not establish a fault"));
+        assert!(!text.contains("could not restart the card"));
+
+        let graphics = diagnose_prior_tail(BUS_LOSS);
+        assert_eq!(graphics.verdict, "card-lost-prior-boot");
+        assert!(graphics.plain_language.contains("device lost from bus"));
+        assert!(!graphics.plain_language.contains("sound part"));
+    }
+
+    #[test]
+    fn prior_card_loss_preserves_existing_finding_precedence() {
+        let mut state = learned_state();
+        let changed =
+            include_str!("../../fixtures/d3/synthetic/different-device-at-bdf-pci-topology.txt");
+        for (snapshot, expected) in [(ABSENT, "bus-absent"), (changed, "hardware-changed")] {
+            let mut observation = input(snapshot, None, Some(CARD_LOSS_TAIL));
+            observation.boot_inventory = Some(BootInventory {
+                boot_ids: vec![
+                    "cccccccccccc4ccc8ccccccccccccccc".into(),
+                    observation.current_boot_id.clone(),
+                ],
+            });
+            let result = diagnosis(evaluate(&observation, &mut state).unwrap());
+            assert_eq!(result.verdict, expected);
+            let evidence = result.evidence.join("\n");
+            let absent = expected == "bus-absent";
+            assert_eq!(evidence.contains("device inaccessible"), absent);
+            assert_eq!(evidence.contains("GPU reset end with ret = -19"), absent);
+            if absent {
+                assert!(result
+                    .suggested_fixes
+                    .iter()
+                    .any(|fix| fix == HARDWARE_SAFETY));
+            }
+        }
+
+        let absent = input(ABSENT, Some(INVENTORY), None);
+        evaluate(&absent, &mut state).unwrap();
+        let pending = state.pending.clone();
+        let precursor_tail = include_str!("../../fixtures/d3/synthetic/precursor-prior-tail.log");
+        let tail = format!("{CARD_LOSS_TAIL}{precursor_tail}");
+        let observation = input(HEALTHY, Some(PRECURSOR_INVENTORY), Some(&tail));
+        let result = diagnosis(evaluate(&observation, &mut state).unwrap());
+        assert_eq!(result.verdict, "precursor-warning");
+        let evidence = result.evidence.join("\n");
+        assert!(evidence.contains("device inaccessible"));
+        assert!(evidence.contains("GPU reset end with ret = -19"));
+        assert!(evidence.contains("earlier bus absence recorded"));
+        assert_eq!(state.pending, pending);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_tail_entry_cap_is_reported_only_without_a_complete_kernel_excerpt() {
+        let line = "2026-07-21T23:15:00+00:00 host kernel: sample\n";
+        let capped = line.repeat(JOURNAL_TAIL_ENTRY_LIMIT);
+        assert!(!tail_entry_cap_is_missing(&capped, true));
+        assert!(tail_entry_cap_is_missing(&capped, false));
+        let below_cap = line.repeat(JOURNAL_TAIL_ENTRY_LIMIT - 1);
+        assert!(!tail_entry_cap_is_missing(&below_cap, false));
+    }
+
     #[test]
     fn boot_ids_normalize_and_schema_rejects_bad_input() {
         assert_eq!(
@@ -1873,40 +2312,30 @@ mod tests {
     #[test]
     fn combine_prior_deduplicates_overlap_and_preserves_disjoint_order() {
         assert_eq!(
-            combine_prior(
-                Some("kernel-a\nkernel-b".into()),
-                Some("kernel-b\ntail-c".into())
-            ),
+            combine_prior(Some("kernel-a\nkernel-b"), Some("kernel-b\ntail-c")),
             Some("kernel-a\nkernel-b\ntail-c".into())
         );
         assert_eq!(
-            combine_prior(Some("kernel-a".into()), Some("tail-b".into())),
+            combine_prior(Some("kernel-a"), Some("tail-b")),
             Some("kernel-a\ntail-b".into())
         );
     }
     #[test]
     fn combine_prior_handles_empty_inputs() {
-        assert_eq!(
-            combine_prior(Some(String::new()), Some(String::new())),
-            Some(String::new())
-        );
-        assert_eq!(
-            combine_prior(None, Some("tail".into())),
-            Some("tail".into())
-        );
-        assert_eq!(combine_prior(Some("kernel".into()), None), None);
+        assert_eq!(combine_prior(Some(""), Some("")), Some(String::new()));
+        assert_eq!(combine_prior(None, Some("tail")), Some("tail".into()));
+        assert_eq!(combine_prior(Some("kernel"), None), None);
     }
 
     #[test]
     fn capture_a_kernel_and_tail_merge_without_fabricating_non_monotonic_time() {
         let merged = combine_prior(
-            Some(
-                include_str!("../../fixtures/d3/real/capture-a/journal-previous-1-kernel.log")
-                    .into(),
-            ),
-            Some(
-                include_str!("../../fixtures/d3/real/capture-a/journal-previous-1-tail.log").into(),
-            ),
+            Some(include_str!(
+                "../../fixtures/d3/real/capture-a/journal-previous-1-kernel.log"
+            )),
+            Some(include_str!(
+                "../../fixtures/d3/real/capture-a/journal-previous-1-tail.log"
+            )),
         )
         .unwrap();
         let snapshot = parse_pci_snapshot(include_str!(
@@ -1928,7 +2357,7 @@ mod tests {
     fn timestamp_merge_keeps_a_precursor_when_tail_starts_before_kernel_overlap() {
         let kernel = "2026-07-21T23:58:00+00:00 host kernel: amdgpu 0000:03:00.0: amdgpu: SMU: response:0xFFFFFFFF\n2026-07-21T23:58:01+00:00 host kernel: amdgpu 0000:03:00.0: amdgpu: SMU: response:0xFFFFFFFF\n2026-07-21T23:58:02+00:00 host kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin\n2026-07-21T23:58:03+00:00 host kernel: amdgpu 0000:03:00.0: amdgpu: SMU: response:0xFFFFFFFF\n2026-07-21T23:58:04+00:00 host kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin";
         let tail = format!("2026-07-21T23:57:59+00:00 host app[1]: userspace record before overlap\n{kernel}\n2026-07-21T23:59:00+00:00 host systemd[1]: Reached target Shutdown.");
-        let merged = combine_prior(Some(kernel.into()), Some(tail)).unwrap();
+        let merged = combine_prior(Some(kernel), Some(&tail)).unwrap();
         let snapshot = parse_pci_snapshot(RECOVERY).unwrap();
         let baseline = baseline_from(
             snapshot
@@ -2337,6 +2766,8 @@ mod tests {
             snapshot: legacy_snapshot,
             boot_inventory: Some(legacy_inventory),
             current_journal: Some(legacy_kernel.into()),
+            prior_kernel: None,
+            prior_kernel_bounded: false,
             prior_tail: None,
             prior_timing_unreliable: false,
             collection_missing: vec![],
@@ -2675,7 +3106,7 @@ mod tests {
         let tail = format!(
             "{kernel}\n2026-07-21T23:59:00+00:00 host systemd[1]: Reached target Shutdown."
         );
-        let merged = combine_prior(Some(kernel), Some(tail)).unwrap();
+        let merged = combine_prior(Some(&kernel), Some(&tail)).unwrap();
         let snapshot = parse_pci_snapshot(RECOVERY).unwrap();
         let baseline = baseline_from(
             snapshot
@@ -2690,15 +3121,15 @@ mod tests {
             "within-source repeats must fire"
         );
         assert_eq!(
-            combine_prior(Some("SMU\nSMU\nSMU".into()), Some("SMU".into())),
+            combine_prior(Some("SMU\nSMU\nSMU"), Some("SMU")),
             Some("SMU\nSMU\nSMU".into())
         );
         assert_eq!(
-            combine_prior(Some("SMU\nSMU".into()), Some("SMU\nSMU".into())),
+            combine_prior(Some("SMU\nSMU"), Some("SMU\nSMU")),
             Some("SMU\nSMU".into())
         );
         assert_eq!(
-            combine_prior(Some("SMU".into()), Some("SMU\nSMU".into())),
+            combine_prior(Some("SMU"), Some("SMU\nSMU")),
             Some("SMU\nSMU".into())
         );
     }

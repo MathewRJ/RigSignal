@@ -83,7 +83,7 @@ bundled local stack pins to a tested version).
 | Feature | Linux | Windows | Offline |
 |---|---|---|---|
 | Core metrics (8 streams) | ✅ | 🟡 (8/8 implemented; gaps documented) | ✅ (inherited) |
-| eBPF deep probes | ✅ | n/a | ✅ (inherited) |
+| eBPF deep probes | ✅ (in no release since 0.3.4, [guide](ebpf.md)) | n/a | ✅ (inherited) |
 | Settings Tier 1 — manual CLI/config | ✅ | 🔲 | ✅ (inherited) |
 | Settings Tier 2 — auto-detect (DLL/ETW) | ✅ (/proc/maps) | ✅ (EnumProcessModules) | ✅ (inherited) |
 | Settings Tier 3 — per-game config profiles | ✅ | 🔲 | ✅ (inherited) |
@@ -144,8 +144,8 @@ emission boundary, and pinned/hardened eBPF release-build toolchain. See `CHANGE
 
 **Deployment.** The local ElasticHome Elasticsearch stack is active (cloud migrated 2026-07-09). Agents run on the gaming host and the streaming client in spool-file output mode.
 
-**Distribution.** `rigsignal-git` is live on AUR and `install.sh` is live (now installing pre-built
-eBPF from the Linux tarball as of 0.3.0). `.deb`/`.rpm`/`.pkg.tar.zst` packages are agent-only (no
+**Distribution.** `rigsignal-git` is live on AUR and `install.sh` is live. No release since 0.3.4
+contains the eBPF daemon ([eBPF guide](ebpf.md)). `.deb`/`.rpm`/`.pkg.tar.zst` packages are agent-only (no
 eBPF). There is no winget package — it remains unavailable/closed pending the elastic/integrations
 architecture rework. elastic/integrations PR #18878 remains deferred for the maintainer
 architecture rework and `fields.yml` gating.

@@ -79,6 +79,10 @@ fn battery_pct(bat: &str) -> Option<f64> {
 }
 
 fn battery_rate_w(bat: &str) -> Option<f64> {
+    // The kernel tells how much power flows; which way is in the status only.
+    if read_str_file(&format!("{bat}/status")).as_deref() == Some("Charging") {
+        return None;
+    }
     // Power now in µW
     if let Some(uw) = read_int(&format!("{bat}/power_now")) {
         return Some(((uw as f64 / 1_000_000.0) * 100.0).round() / 100.0);
@@ -172,5 +176,40 @@ impl Collector for PowerCollector {
         }
 
         Ok(Some(json!({ "rigsignal": { "power": power } })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Battery(std::path::PathBuf);
+
+    impl Drop for Battery {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn power_that_flows_into_the_battery_is_no_drain() {
+        let name = format!("rigsignal-battery-{}", uuid::Uuid::new_v4());
+        let battery = Battery(std::env::temp_dir().join(name));
+        std::fs::create_dir(&battery.0).unwrap();
+        let bat = battery.0.to_str().expect("a plain path");
+        let write = |file: &str, text: &str| std::fs::write(battery.0.join(file), text).unwrap();
+        write("voltage_now", "15000000\n");
+        // 30 W, once told as power and once by current and voltage.
+        for (power, current) in [("30000000\n", ""), ("", "2000000\n")] {
+            write("power_now", power);
+            write("current_now", current);
+            // On a weak charger the battery drains too, and says so.
+            for status in ["", "Discharging\n", "Not charging\n", "Unknown\n"] {
+                write("status", status);
+                assert_eq!(battery_rate_w(bat), Some(30.0), "{status:?}");
+            }
+            write("status", "Charging\n");
+            assert_eq!(battery_rate_w(bat), None);
+        }
     }
 }

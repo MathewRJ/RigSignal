@@ -8,20 +8,23 @@
 
 use std::fs;
 use std::io::Read;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A TCP port with nothing listening on it.
+/// A TCP port with nothing listening on it: discard, as other tests here use.
 ///
-/// Bind to port 0 so the OS picks a free one, learn the number, then drop the
-/// listener. The caller MUST verify the refusal rather than assume it.
+/// Deliberately NOT a free port that is taken and let go, which was flaky. The
+/// test beside this one spawns an agent at the same time, and on Linux a child
+/// holds a copy of every open socket until it execs, so a dropped listener can
+/// go on answering. A port the OS hands out can also be handed out again, or be
+/// picked as a connection's own outgoing port. 9 is open to none of these:
+/// nothing here binds it, and it is below the ephemeral range.
+///
+/// The caller MUST still verify the refusal rather than assume it.
 fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("read local addr").port();
-    drop(listener);
-    port
+    9
 }
 
 /// Assert that a connection to the port does not SUCCEED.

@@ -1,6 +1,8 @@
 # Architecture
 
 > **Status:** Last reviewed 2026-06-10. This document predates the 0.3.x releases and is not actively maintained. For current project state see `docs/STATUS.md`.
+>
+> The eBPF parts below are not in the agent: the probes run in a daemon of its own (`ebpf/` in the source), which no release since 0.3.4 contains, and `diagnose` does not check for them. See [the eBPF guide](ebpf.md).
 
 ## Overview
 

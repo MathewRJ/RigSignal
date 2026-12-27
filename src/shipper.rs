@@ -28,6 +28,8 @@ const RETENTION_SCAN_BATCH: usize = 1_000;
 /// Recovery retains at most this many bytes for the JSON parser at a time. Larger
 /// complete lines are malformed; an unterminated final chunk is partial regardless of size.
 const RECOVERY_MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Buffer of a spool file: a shorter line enters it whole or not at all.
+const SPOOL_BUFFER_BYTES: usize = 64 * 1024;
 /// Elastic Agent filestream ignores files smaller than this fingerprint window.
 const MIN_PUBLISHED_SPOOL_BYTES: u64 = 1024;
 const SPOOL_LOCK_RETRY_CAP: Duration = Duration::from_secs(2);
@@ -116,6 +118,11 @@ pub struct SpoolWriter {
     next_seq: u32,
     lock_file: File,
     retention_scan: Option<ReadDir>,
+    /// Game summaries no buffer has taken yet.
+    owed: Vec<Value>,
+    /// Game summaries still to be refused, as a full disk would.
+    #[cfg(test)]
+    pub(crate) refused_summaries: usize,
     #[cfg(test)]
     retention_entries_scanned: usize,
     #[cfg(test)]
@@ -185,6 +192,9 @@ impl SpoolWriter {
             next_seq,
             lock_file,
             retention_scan: None,
+            owed: Vec::new(),
+            #[cfg(test)]
+            refused_summaries: 0,
             #[cfg(test)]
             retention_entries_scanned: 0,
             #[cfg(test)]
@@ -212,20 +222,11 @@ impl SpoolWriter {
         }
 
         for (slug, docs) in grouped {
-            self.ensure_spool(&slug)?;
             for doc in docs {
-                let line = serde_json::to_vec(doc).context("serialising spool doc")?;
-                {
-                    let spool = self
-                        .spools
-                        .get_mut(&slug)
-                        .expect("dataset spool exists after ensure_spool");
-                    spool.writer.write_all(&line).context("writing spool doc")?;
-                    spool
-                        .writer
-                        .write_all(b"\n")
-                        .context("writing spool newline")?;
-                    spool.current_file_bytes += line.len() as u64 + 1;
+                if let Err(error) = self.hold(&slug, doc) {
+                    let summary = doc.pointer("/rigsignal/summary").map(|_| doc.clone());
+                    self.owed.extend(summary);
+                    return Err(error);
                 }
                 self.rotate_if_needed(&slug)?;
             }
@@ -239,7 +240,34 @@ impl SpoolWriter {
         Ok(())
     }
 
+    /// Put the line of a document into its stream's buffer, in one write.
+    fn hold(&mut self, slug: &str, doc: &Value) -> Result<()> {
+        #[cfg(test)]
+        self.refuse_summary(doc)?;
+        self.ensure_spool(slug)?;
+        let mut line = serde_json::to_vec(doc).context("serialising spool doc")?;
+        line.push(b'\n');
+        let spool = self
+            .spools
+            .get_mut(slug)
+            .expect("dataset spool exists after ensure_spool");
+        spool.writer.write_all(&line).context("writing spool doc")?;
+        spool.current_file_bytes += line.len() as u64;
+        Ok(())
+    }
+
+    /// Try the owed summaries again. `write_docs` takes back what it can't hold.
+    fn write_owed(&mut self) -> Result<()> {
+        let mut answer = Ok(());
+        for doc in std::mem::take(&mut self.owed) {
+            answer = answer.and(self.write_docs(std::slice::from_ref(&doc)));
+        }
+        answer
+    }
+
     pub fn rotate_stale_files(&mut self) -> Result<()> {
+        // A refusal here stops neither the pruning nor any rotation.
+        let _ = self.write_owed();
         self.prune_retained_quarantines()?;
         if self.max_file_age.as_secs() == 0 {
             return Ok(());
@@ -295,8 +323,8 @@ impl SpoolWriter {
     /// Flush and close every active writer before publishing. Empty active files
     /// are removed rather than left for a future process to mistake as stranded.
     pub fn finalize_all(&mut self) -> Result<()> {
+        let mut first_error = self.write_owed().err();
         let slugs: Vec<String> = self.spools.keys().cloned().collect();
-        let mut first_error = None;
         for slug in slugs {
             let spool = self
                 .spools
@@ -478,6 +506,17 @@ impl SpoolWriter {
         Ok(())
     }
 
+    /// Fail for a game summary while refusals are due. Every other line goes
+    /// through, also into the same file.
+    #[cfg(test)]
+    fn refuse_summary(&mut self, doc: &Value) -> Result<()> {
+        if self.refused_summaries > 0 && doc.pointer("/rigsignal/summary").is_some() {
+            self.refused_summaries -= 1;
+            anyhow::bail!("summary refused by the test");
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn retention_entries_scanned(&self) -> usize {
         self.retention_entries_scanned
@@ -501,7 +540,7 @@ impl DatasetSpool {
 
         Ok(Self {
             active_path,
-            writer: BufWriter::new(file),
+            writer: BufWriter::with_capacity(SPOOL_BUFFER_BYTES, file),
             current_file_bytes: 0,
             current_file_started: Instant::now(),
         })
@@ -518,7 +557,7 @@ impl DatasetSpool {
             .with_context(|| format!("re-opening active spool file: {}", active_path.display()))?;
         Ok(Self {
             active_path,
-            writer: BufWriter::new(file),
+            writer: BufWriter::with_capacity(SPOOL_BUFFER_BYTES, file),
             current_file_bytes,
             current_file_started,
         })
@@ -2025,6 +2064,83 @@ mod tests {
             "data_stream": { "dataset": dataset },
             "marker": marker,
         })
+    }
+
+    fn summary_doc(marker: &str) -> Value {
+        let mut doc = test_doc("rigsignal.session", marker);
+        doc["rigsignal"] = json!({"summary": {"ended": true}});
+        doc
+    }
+
+    /// A full disk fails the flush, not the write into the buffer. The second
+    /// size is longer than the buffer a stream started with before.
+    #[test]
+    fn line_the_file_refuses_comes_out_once_and_whole() -> Result<()> {
+        for size in [10, 20_000] {
+            let dir = temp_spool_dir(&format!("refused-line-{size}"));
+            let mut writer = SpoolWriter::new(&dir, 0, 0, 72)?;
+            writer.write_docs(&[test_doc("rigsignal.session", "start-marker")])?;
+
+            // A handle opened for reading refuses every write.
+            let active = dir.join("rigsignal-session.ndjson.tmp");
+            let swap_file = |writer: &mut SpoolWriter, file: File| {
+                let spool = writer.spools.get_mut("session").expect("stream is open");
+                *spool.writer.get_mut() = file;
+            };
+            swap_file(&mut writer, File::open(&active)?);
+            let marker = format!("summary-marker{}", "x".repeat(size));
+            assert!(writer.write_docs(&[summary_doc(&marker)]).is_err());
+            assert!(writer.owed.is_empty());
+
+            swap_file(&mut writer, OpenOptions::new().append(true).open(&active)?);
+            writer.write_docs(&[test_doc("rigsignal.session", "end-marker")])?;
+            writer.finalize_all()?;
+            let finals = published_spool_files(&dir)?;
+            assert_eq!(finals.len(), 1);
+            let mut markers = Vec::new();
+            for line in fs::read_to_string(&finals[0])?.lines() {
+                let doc: Value = serde_json::from_str(line)?;
+                markers.push(doc["marker"].as_str().unwrap_or("").to_owned());
+            }
+            assert_eq!(markers, ["start-marker", marker.as_str(), "end-marker"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn summary_is_owed_until_its_file_opens_and_stops_no_other_stream() -> Result<()> {
+        let dir = temp_spool_dir("owed-summary");
+        let mut writer = SpoolWriter::new(&dir, 0, 60, 72)?;
+        // A folder in the place of the active file.
+        let active = dir.join("rigsignal-session.ndjson.tmp");
+        fs::create_dir(&active)?;
+        assert!(writer.write_docs(&[summary_doc("owed-marker")]).is_err());
+        assert_eq!(writer.owed.len(), 1);
+
+        writer.write_docs(&[test_doc("rigsignal.frame", "stale-marker")])?;
+        writer
+            .spools
+            .get_mut("frame")
+            .expect("frame spool should exist")
+            .current_file_started = Instant::now() - Duration::from_secs(61);
+        writer.rotate_stale_files()?;
+        let finals = published_spool_files(&dir)?;
+        assert_eq!(count_marker(&finals, "stale-marker")?, 1);
+
+        writer.write_docs(&[test_doc("rigsignal.frame", "last-marker")])?;
+        assert!(writer.finalize_all().is_err());
+        let finals = published_spool_files(&dir)?;
+        assert_eq!(count_marker(&finals, "last-marker")?, 1);
+        assert_eq!(writer.owed.len(), 1);
+
+        fs::rename(&active, dir.join("folder-moved-away"))?;
+        writer.rotate_stale_files()?;
+        assert!(writer.owed.is_empty());
+        writer.rotate_stale_files()?;
+        writer.finalize_all()?;
+        let finals = published_spool_files(&dir)?;
+        assert_eq!(count_marker(&finals, "owed-marker")?, 1);
+        Ok(())
     }
 
     fn session_fixture(size: usize) -> Vec<u8> {

@@ -127,11 +127,19 @@ including `baseline-required` — can mask a preflight failure.
    undetermined, latch one listed alternative — absence itself is observed.
 5. GPU present + current-relevant precursor on the paired prior boot → `precursor-warning`
    (exit 1).
+5a. GPU present + scoped kernel PCI access failure on the paired prior boot →
+    `card-lost-prior-boot` (exit 1, rule version `d3.2`). Current PCI findings and
+    a matched precursor keep precedence as defined in rows 3–5. Both
+    `bus-absent` and `precursor-warning` include paired access or recovery evidence.
+5b. GPU present + amdgpu recovery failure on the learned BDF in the paired prior
+    boot with no scoped access report → `gpu-recovery-failed-prior-boot`
+    (exit 1, lower confidence than `card-lost-prior-boot`).
 6. GPU present + pending recorded fault from an EARLIER boot ID → `recovered` (exit 0),
-   consuming the pending finding (next run → `ok`).
-7. GPU present, prior-boot history unavailable (rotated/no prior Linux boot) →
-   `history-unavailable` typed non-finding (exit 0) — never a bare `ok` claim.
-8. Otherwise → `ok` (exit 0).
+   consuming the pending finding.
+7. GPU present, paired prior history unavailable or insufficient for the checks →
+   `history-unavailable` typed non-finding (exit 0).
+8. GPU present, with no checked pattern matching the available paired prior log →
+   `ok` (exit 0).
 Non-Linux → typed `not-applicable` (exit 0). Every finding carries confidence basis,
 falsifier, `supported_scope`, `missing_evidence`, `nearest_alternative` — all fields
 present, `missing_evidence` may legitimately be empty; wording is "most consistent with" —
@@ -159,6 +167,18 @@ truncated-tail). "Failed to export SMU metrics" patterns DEFERRED until a captur
 exists. Shutdown-tail evidence grades confidence: tail present + no terminal shutdown
 markers strengthens; tail missing/truncated lowers confidence and can never support a latch
 claim on its own.
+
+**Prior-boot access rule (`d3.2`):** Scan the retained paired kernel records with no
+extra time cutoff. Match `device lost from bus` from amdgpu at the learned BDF, or
+`device inaccessible` from the kernel on that PCI domain, bus, and device number,
+including a companion function. The learned-BDF amdgpu messages
+`GPU Recovery Failed: -19` and `GPU reset end with ret = -19` raise confidence
+when matched alongside access failure. Record the observed time and BDF. The
+event can precede shutdown by hours. The end-oriented live sources retain at most
+1 MiB each, with a 2,048-entry cap on the full tail. Report byte limits in
+`missing_evidence` because a flood can hide earlier records. Report the tail
+entry cap when the kernel excerpt is missing or byte-capped. A retained access
+or recovery report from either paired source is sufficient for a finding.
 
 **Evidence output & PII:** emit normalized evidence facts (parsed fields) rather than raw
 journal lines wherever possible; any retained excerpt passes a defined redactor (usernames,
@@ -196,8 +216,10 @@ redaction unit tests. D6's strip-and-truncate helper is insufficient — extend 
   `bus-absent` → creates/replaces the pending record; `recovered` → consumes it;
   `hardware-changed` → clears it (the baseline no longer describes the machine — a later
   healthy run must NOT emit `recovered` for a fault recorded against replaced hardware);
-  all other verdicts (`precursor-warning` included) preserve `pending` unchanged and never
-  create one — a warning has no confirmed fault to recover from.
+  all other verdicts preserve `pending` unchanged and never create one.
+  `precursor-warning`, `card-lost-prior-boot` and `gpu-recovery-failed-prior-boot`
+  include any earlier pending bus-absence in the evidence so it remains visible
+  until a later `recovered` result can consume it.
 - `recovered` semantics: emitted only when the current (normalized) boot ID differs from the
   pending finding's observation boot ID and no current finding exists; emitting consumes the
   pending record — `recovered` fires exactly once per fault.

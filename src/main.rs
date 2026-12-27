@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use collectors::Collector;
-use config::OutputMode;
+use config::{CollectionConfig, OutputMode};
 use detectors::contract::diagnosis_event::{
     DiagnosisEvent, EventContext, InputMode, ValidationError,
 };
@@ -594,7 +594,7 @@ fn build_session_start_doc(
     hostname: &str,
 ) -> Value {
     let base = session.base_doc(hostname);
-    let ts = json!({ "@timestamp": utc_now() });
+    let ts = json!({ "@timestamp": session.next_line_time() });
     let mut doc = deep_merge(deep_merge(ts, base), host_snapshot.clone());
     if let Some(settings) = &session.settings_overlay {
         doc = deep_merge(doc, settings.clone());
@@ -611,7 +611,7 @@ fn build_game_detected_doc(
     target: &session::Target,
 ) -> Value {
     let base = session.base_doc(hostname);
-    let ts = json!({ "@timestamp": utc_now() });
+    let ts = json!({ "@timestamp": session.next_line_time() });
     let mut compat = serde_json::Map::new();
     if let Some(v) = &target.proton_version {
         compat.insert("proton_version".to_string(), Value::String(v.clone()));
@@ -640,6 +640,7 @@ fn build_game_detected_doc(
 enum SessionCaptureSource {
     Unobserved,
     Single(String),
+    Mixed,
     Unproved,
 }
 
@@ -648,6 +649,7 @@ impl SessionCaptureSource {
         match (&*self, source) {
             (Self::Unobserved, Some(source)) => *self = Self::Single(source.to_owned()),
             (Self::Single(previous), Some(source)) if previous.as_str() == source => {}
+            (Self::Single(_), Some(_)) | (Self::Mixed, _) => *self = Self::Mixed,
             _ => *self = Self::Unproved,
         }
     }
@@ -656,8 +658,16 @@ impl SessionCaptureSource {
 struct SessionAccumulators {
     capture_source: SessionCaptureSource,
     fps_samples: Vec<f64>,
+    /// Seconds the frame reading of this tick stands for, and the frames in
+    /// them, if not one second.
+    tick_covered_s: Option<(f64, f64)>,
+    /// Seconds, and the frames in them, by which the frame readings go beyond
+    /// one second each. Negative if they stand for less.
+    beyond_tick_s: f64,
+    beyond_tick_frames: f64,
     frametime_samples: Vec<f64>,
-    stutter_total: i64,
+    /// None until a reading has a count.
+    stutter_total: Option<i64>,
     frametime_over_cutoff_count: Option<u64>,
     frametime_over_cutoff_max_ms: Option<f64>,
     peak_gpu_temp: Option<f64>,
@@ -673,8 +683,11 @@ impl SessionAccumulators {
         SessionAccumulators {
             capture_source: SessionCaptureSource::Unobserved,
             fps_samples: Vec::new(),
+            tick_covered_s: None,
+            beyond_tick_s: 0.0,
+            beyond_tick_frames: 0.0,
             frametime_samples: Vec::new(),
-            stutter_total: 0,
+            stutter_total: None,
             frametime_over_cutoff_count: None,
             frametime_over_cutoff_max_ms: None,
             peak_gpu_temp: None,
@@ -721,11 +734,15 @@ impl SessionAccumulators {
                         .and_then(|session| session.get("capture_source"))
                         .and_then(Value::as_str),
                 );
+                let covered = self.tick_covered_s.take();
                 if let Some(avg) = fps.get("avg_1s").and_then(|v| v.as_f64()) {
                     self.fps_samples.push(avg);
+                    let (seconds, frames) = covered.unwrap_or((1.0, avg));
+                    self.beyond_tick_s += seconds - 1.0;
+                    self.beyond_tick_frames += frames - avg;
                 }
                 if let Some(sc) = fps.get("stutter_count").and_then(|v| v.as_i64()) {
-                    self.stutter_total += sc;
+                    *self.stutter_total.get_or_insert(0) += sc;
                 }
                 if let Some(count) = fps
                     .get("frametime_over_cutoff_count")
@@ -802,7 +819,6 @@ struct SessionCollection<'a> {
     acc: SessionAccumulators,
     // Preserve the last target for the final summary after a game exits.
     last_known_game: Option<session::Target>,
-    exit_summary_written: bool,
 }
 
 impl<'a> SessionCollection<'a> {
@@ -819,8 +835,12 @@ impl<'a> SessionCollection<'a> {
             session_tick: 0,
             acc: SessionAccumulators::new(),
             last_known_game: None,
-            exit_summary_written: false,
         }
+    }
+
+    /// A summary at the end of the agent: of the game that runs, or of a run without any.
+    fn owes_last_summary(&self, session: &session::SessionManager) -> bool {
+        self.session_tick > 0 && (session.current_game.is_some() || self.last_known_game.is_none())
     }
 
     async fn handle_event(
@@ -828,11 +848,30 @@ impl<'a> SessionCollection<'a> {
         event: SessionEvent,
         session: &mut session::SessionManager,
         collectors: &mut [Box<dyn Collector>],
-        emit: impl std::ops::AsyncFnOnce(SessionEventDocument) -> bool,
+        mut emit: impl std::ops::AsyncFnMut(SessionEventDocument) -> bool,
+    ) {
+        let event = match event {
+            SessionEvent::GameChanged(ended, started) => {
+                let ended = SessionEvent::GameEnded(ended);
+                self.apply(ended, session, collectors, &mut emit).await;
+                self.session_tick = 1; // this tick is the new game's
+                session.observe_detected_target(Some(started), std::time::Instant::now())
+            }
+            event => event,
+        };
+        self.apply(event, session, collectors, &mut emit).await;
+    }
+
+    async fn apply(
+        &mut self,
+        event: SessionEvent,
+        session: &mut session::SessionManager,
+        collectors: &mut [Box<dyn Collector>],
+        mut emit: impl std::ops::AsyncFnMut(SessionEventDocument) -> bool,
     ) {
         match event {
             SessionEvent::GameStarted(target) => {
-                self.exit_summary_written = false;
+                self.session_start = std::time::Instant::now();
                 tracing::info!(
                     "Game detected: {} (pid {}, all_pids={:?})",
                     target.display_name,
@@ -858,11 +897,11 @@ impl<'a> SessionCollection<'a> {
                 }
 
                 // D.8: maps auto-detection (upscaler, frame-gen) — lowest precedence.
-                let maps_ov = dllscan::settings_overlay_from_maps(target.pid);
+                let maps_ov = dllscan::settings_overlay_from_maps(target.library_pid);
                 if !maps_ov.is_null() {
                     tracing::info!(
                         "Maps auto-detection: upscaler/frame-gen hints applied (pid {})",
-                        target.pid
+                        target.library_pid
                     );
                     let existing = session.settings_overlay.take().unwrap_or_else(|| json!({}));
                     // existing wins on conflict — profile/CLI/config have higher precedence.
@@ -896,18 +935,31 @@ impl<'a> SessionCollection<'a> {
                         duration_s,
                         self.session_tick
                     );
-                    self.exit_summary_written =
-                        emit(SessionEventDocument::Summary(summary_doc)).await;
+                    emit(SessionEventDocument::Summary(summary_doc)).await;
                 }
                 // Restore CLI+config overlay so the next game starts clean.
                 session.settings_overlay = self.base_settings_overlay.clone();
+                session.drop_game_label();
                 // Reset per-session state for next game.
                 self.acc = SessionAccumulators::new();
                 self.session_start = std::time::Instant::now();
                 self.session_tick = 0;
                 self.last_known_game = Some(target); // keep for shutdown-path fallback
             }
-            SessionEvent::NoChange => {}
+            SessionEvent::GameMoved(target) => {
+                for collector in collectors {
+                    collector.set_game_pid(Some(target.pid));
+                }
+                // Another process to look at: look again. What is known wins, as above.
+                let looked_at = self.last_known_game.as_ref().map(|game| game.library_pid);
+                if looked_at != Some(target.library_pid) {
+                    let maps_ov = dllscan::settings_overlay_from_maps(target.library_pid);
+                    let existing = session.settings_overlay.take().unwrap_or_else(|| json!({}));
+                    session.settings_overlay = Some(deep_merge(maps_ov, existing));
+                }
+                self.last_known_game = Some(target);
+            }
+            SessionEvent::GameChanged(..) | SessionEvent::NoChange => {}
         }
     }
 }
@@ -926,11 +978,15 @@ fn build_summary_doc(
     let mut summary = serde_json::Map::new();
     summary.insert("ended".to_string(), Value::Bool(true));
     summary.insert("duration_s".to_string(), Value::from(duration_s));
-    summary.insert(
-        "fps_coverage_s".to_string(),
-        Value::from(acc.fps_samples.len() as i64),
-    );
-    summary.insert("stutter_count".to_string(), Value::from(acc.stutter_total));
+    let coverage_s = (acc.fps_samples.len() as f64 + acc.beyond_tick_s).round() as i64;
+    // Zero is kept for a session without frame readings.
+    let coverage_s = coverage_s.max(i64::from(!acc.fps_samples.is_empty()));
+    summary.insert("fps_coverage_s".to_string(), Value::from(coverage_s));
+    // A count from one of two sources is a count of a part of the frames.
+    let mixed = matches!(acc.capture_source, SessionCaptureSource::Mixed);
+    if let Some(total) = acc.stutter_total.filter(|_| !mixed) {
+        summary.insert("stutter_count".to_string(), Value::from(total));
+    }
 
     if let Some(count) = acc.frametime_over_cutoff_count {
         summary.insert("frametime_over_cutoff_count".into(), Value::from(count));
@@ -953,7 +1009,8 @@ fn build_summary_doc(
             "low_1pct_fps".to_string(),
             Value::from(sorted[low_idx] as i64),
         );
-        let total_frames = (acc.fps_samples.iter().sum::<f64>() * interval).round() as i64;
+        let tick_frames = acc.fps_samples.iter().sum::<f64>() * interval;
+        let total_frames = (tick_frames + acc.beyond_tick_frames).round() as i64;
         summary.insert("total_frames".to_string(), Value::from(total_frames));
     }
 
@@ -992,7 +1049,7 @@ fn build_summary_doc(
         base = deep_merge(base, overlay);
     }
 
-    let ts = json!({ "@timestamp": utc_now() });
+    let ts = json!({ "@timestamp": session.next_line_time() });
     let summary_overlay = json!({ "rigsignal": { "summary": summary } });
     let mut doc = deep_merge(
         deep_merge(deep_merge(ts, base), host_snapshot.clone()),
@@ -1010,35 +1067,44 @@ fn build_summary_doc(
 
 // ── Collector assembly ────────────────────────────────────────────────────────
 
+/// The collector of a stream that is on. For one that is off none is made, so nothing is read.
+fn if_on<C: Collector>(on: bool, new: impl FnOnce() -> C) -> Option<Box<dyn Collector>> {
+    on.then(|| Box::new(new()) as Box<dyn Collector>)
+}
+
 /// Build the platform-appropriate set of collectors. Types resolve via the
 /// cfg-gated `pub use` in collectors/mod.rs — Linux pulls from `linux::*`,
 /// Windows from `windows::*` (PDH/DXGI/WMI/PresentMon collectors).
-fn build_collectors(game_pid: Option<u32>) -> Vec<Box<dyn Collector>> {
+fn build_collectors(pid: Option<u32>, on: &CollectionConfig) -> Vec<Box<dyn Collector>> {
+    let off = config::switched_off(on).join(", ");
+    if !off.is_empty() {
+        tracing::info!("Switched off in the config file: {off}");
+    }
     // On Linux the dynamic collector re-evaluates Gamescope FIFOs as they
     // appear and otherwise delegates to MangoHud CSV collection.
     #[cfg(target_os = "linux")]
-    let frame_collector: Box<dyn Collector> = Box::new(collectors::FrameCollector::new(game_pid));
+    let frame_collector = if_on(on.frame_timing, || collectors::FrameCollector::new(pid));
     #[cfg(not(target_os = "linux"))]
-    let frame_collector: Box<dyn Collector> =
-        Box::new(collectors::MangoHudCollector::new(game_pid));
+    let frame_collector = if_on(on.frame_timing, || collectors::MangoHudCollector::new(pid));
 
-    vec![
-        Box::new(collectors::CpuCollector::new(game_pid)),
-        Box::new(collectors::MemoryCollector::new(game_pid)),
-        Box::new(collectors::StorageCollector::new(game_pid)),
-        Box::new(collectors::NetworkCollector::new(game_pid)),
-        Box::new(collectors::PowerCollector::new(game_pid)),
-        Box::new(collectors::AudioCollector::new(game_pid)),
+    let streams = [
+        if_on(on.cpu, || collectors::CpuCollector::new(pid)),
+        if_on(on.memory, || collectors::MemoryCollector::new(pid)),
+        if_on(on.storage, || collectors::StorageCollector::new(pid)),
+        if_on(on.network, || collectors::NetworkCollector::new(pid)),
+        if_on(true, || collectors::PowerCollector::new(pid)),
+        if_on(true, || collectors::AudioCollector::new(pid)),
         frame_collector,
-        Box::new(collectors::GpuCollector::new(game_pid)),
+        if_on(on.gpu, || collectors::GpuCollector::new(pid)),
         #[cfg(target_os = "linux")]
-        Box::new(collectors::StreamClientCollector::new()),
-    ]
+        if_on(true, collectors::StreamClientCollector::new),
+    ];
+    streams.into_iter().flatten().collect()
 }
 
 // ── Dry-run ───────────────────────────────────────────────────────────────────
 
-async fn dry_run() -> Result<()> {
+async fn dry_run(on: &CollectionConfig) -> Result<()> {
     tracing::info!("dry-run mode — validating collectors");
 
     let snapshot = host::collect_snapshot();
@@ -1047,7 +1113,7 @@ async fn dry_run() -> Result<()> {
         serde_json::to_string_pretty(&snapshot)?
     );
 
-    let mut collectors = build_collectors(None);
+    let mut collectors = build_collectors(None, on);
     tracing::info!("Loaded {} collectors", collectors.len());
 
     // Two-tick warmup for delta-based collectors.
@@ -1322,7 +1388,7 @@ async fn run() -> Result<ExitCode> {
     }
 
     if cli.dry_run {
-        dry_run().await?;
+        dry_run(&cfg.collection).await?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1374,7 +1440,7 @@ async fn run() -> Result<ExitCode> {
     let hostname = host::hostname();
 
     // Instantiate all collectors via platform-appropriate builder.
-    let collectors = build_collectors(None);
+    let collectors = build_collectors(None, &cfg.collection);
 
     // Session manager — CLI --label overrides [session].label in config.
     let session_label = cli.label.or_else(|| cfg.session.label.clone());
@@ -1594,7 +1660,9 @@ async fn collect_until_shutdown(
                             SessionEventDocument::Summary(doc) => {
                                 let outcome =
                                     write_output(&cfg, &mut spool_writer, vec![doc], &es_health).await;
-                                let written = matches!(&outcome, Ok(result) if result.succeeded == 1);
+                                // The spool writer holds it or owes it: never a second one.
+                                let written = spool_writer.is_some()
+                                    || matches!(&outcome, Ok(result) if result.succeeded == 1);
                                 if let Err(e) = outcome {
                                     tracing::warn!("Failed to ship summary doc on game exit: {}", error_for_log(&e));
                                 } else if matches!(cfg.output.mode, OutputMode::Elasticsearch) {
@@ -1654,6 +1722,9 @@ async fn collect_until_shutdown(
                     let dataset = c.dataset();
                     match c.collect() {
                         Ok(Some(payload)) => {
+                            if let Some(covered) = c.covered_s() {
+                                collection.acc.tick_covered_s = Some(covered);
+                            }
                             // Stream-client telemetry observes a remote client.  It must
                             // never inherit the agent's generated idle session context.
                             let collector_base = if dataset == "rigsignal.stream_client" {
@@ -1730,7 +1801,7 @@ async fn collect_until_shutdown(
     session.remove_session_json();
 
     let mut summary_written = false;
-    if collection.session_tick > 0 && !collection.exit_summary_written {
+    if collection.owes_last_summary(&session) {
         let duration_s = collection.session_start.elapsed().as_secs();
         let summary_doc = build_summary_doc(
             &session,
@@ -3666,6 +3737,18 @@ mod tests {
         assert!(summary.pointer(path).is_none());
     }
 
+    /// A time so many seconds ago, or as long ago as the clock of a PC that was
+    /// just started reaches back, and how many seconds that is.
+    fn seconds_ago(seconds: u64) -> (std::time::Instant, u64) {
+        let now = std::time::Instant::now();
+        for ago in (1..=seconds).rev() {
+            if let Some(time) = now.checked_sub(std::time::Duration::from_secs(ago)) {
+                return (time, ago);
+            }
+        }
+        (now, 0)
+    }
+
     #[tokio::test]
     async fn second_game_summary_excludes_between_game_ticks() {
         let mut session = session::SessionManager::new();
@@ -3726,7 +3809,8 @@ mod tests {
         collection.acc.update(std::slice::from_ref(&between_games));
         collection.session_tick += 1;
         collection.acc.update(std::slice::from_ref(&between_games));
-        let between_games_start = collection.session_start;
+        // An hour without a game.
+        collection.session_start = seconds_ago(3600).0;
         assert_eq!(collection.acc.fps_samples.len(), 2);
 
         let second = target("second test game");
@@ -3740,7 +3824,8 @@ mod tests {
                 &mut record_summary,
             )
             .await;
-        assert_eq!(collection.session_start, between_games_start);
+        let minutes_played = collection.session_start.elapsed().as_secs() / 60;
+        assert_eq!(minutes_played, 0);
         assert_eq!(collection.session_tick, 2);
         collection.acc.update(&[json!({"rigsignal": {
             "session": {"capture_source": "mangohud"},
@@ -3787,6 +3872,102 @@ mod tests {
         assert_eq!(fields["peak_cpu_temp_c"], 65.0);
         assert_eq!(fields["peak_gpu_power_w"], 120.0);
         assert_eq!(fields["bottleneck_dominant"], "cpu");
+    }
+
+    /// Agent 0.4.0 did this right too: the time that a game has behind it stays when
+    /// another of its processes is measured.
+    #[tokio::test]
+    async fn move_to_another_process_keeps_the_time_played() {
+        let mut session = session::SessionManager::new();
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
+        session.set_session_json_path(dir.0.join("session.json"));
+        let snapshot = json!({});
+        let mut collection = SessionCollection::new(&snapshot, "test-host", None);
+        let mut durations = Vec::new();
+        let mut record_duration = async |document| {
+            if let SessionEventDocument::Summary(doc) = document {
+                durations.push(doc["rigsignal"]["summary"]["duration_s"].as_u64());
+            }
+            true
+        };
+        let (long_ago, seconds) = seconds_ago(600);
+        let started = Some(summary_test_game("Game A", i32::MAX as u32));
+        let moved = Some(summary_test_game("Game A", i32::MAX as u32 - 1));
+        for (detected, at_start) in [(started, true), (moved, false), (None, false)] {
+            collection.session_tick += 1;
+            let event = session.observe_detected_target(detected, std::time::Instant::now());
+            collection
+                .handle_event(event, &mut session, &mut [], &mut record_duration)
+                .await;
+            if at_start {
+                collection.session_start = long_ago;
+            }
+        }
+        let [Some(duration)] = durations[..] else {
+            panic!("{durations:?}");
+        };
+        let expected = seconds..seconds + 60;
+        assert!(expected.contains(&duration), "{duration} s");
+    }
+
+    /// At its end the agent writes a summary for the game that runs, or for a run in
+    /// which no game ran. One that was not delivered is not replaced by the idle time
+    /// after it.
+    #[tokio::test]
+    async fn last_summary_is_of_a_running_game_or_of_a_run_without_any() {
+        let mut session = session::SessionManager::new();
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
+        session.set_session_json_path(dir.0.join("session.json"));
+        let snapshot = json!({});
+        let mut collection = SessionCollection::new(&snapshot, "test-host", None);
+        let mut owed = Vec::new();
+        // The summary of Game A is delivered, that of Game B is not.
+        for (detected, delivered) in [
+            (None, true),
+            (Some(summary_test_game("Game A", i32::MAX as u32)), true),
+            (None, true),
+            (Some(other_summary_test_game()), true),
+            (None, false),
+        ] {
+            collection.session_tick += 1;
+            let event = session.observe_detected_target(detected, std::time::Instant::now());
+            collection
+                .handle_event(event, &mut session, &mut [], async |_| delivered)
+                .await;
+            // One more tick, for an exit starts the count anew.
+            collection.session_tick += 1;
+            owed.push(collection.owes_last_summary(&session));
+        }
+        assert_eq!(owed, [true, true, false, true, false]);
+    }
+
+    /// Builds the collectors of this PC but reads nothing with them.
+    #[test]
+    fn stream_switched_off_in_the_config_file_has_no_collector() {
+        let datasets = |collection: &str| -> Vec<&'static str> {
+            let text = format!("[elasticsearch]\nendpoint=''\n[collection]\n{collection}");
+            let cfg: config::Config = toml::from_str(&text).unwrap();
+            let built = build_collectors(None, &cfg.collection);
+            built.iter().map(|collector| collector.dataset()).collect()
+        };
+        let all = datasets("");
+        // Neither is a stream, and the reference says that the agent reads neither.
+        let unread = "ebpf = false\ngame_detection = false\n";
+        assert_eq!(datasets(unread), all);
+        for (switch, dataset) in [
+            ("cpu", "rigsignal.cpu"),
+            ("memory", "rigsignal.memory"),
+            ("gpu", "rigsignal.gpu"),
+            ("storage", "rigsignal.storage"),
+            ("network", "rigsignal.network"),
+            ("frame_timing", "rigsignal.frame"),
+        ] {
+            assert!(all.contains(&dataset), "{dataset}");
+            let mut others = all.clone();
+            others.retain(|name| *name != dataset);
+            let built = datasets(&format!("{switch} = false\n"));
+            assert_eq!(built, others, "{switch}");
+        }
     }
 
     #[test]
@@ -3838,7 +4019,7 @@ mod tests {
         fn collect(&mut self) -> Result<Option<Value>> {
             Ok(self
                 .0
-                .map(|_| json!({"rigsignal": {"fps": {"avg_1s": 60.0}}})))
+                .map(|pid| json!({"rigsignal": {"pid": pid, "fps": {"avg_1s": 60.0}}})))
         }
     }
 
@@ -3854,8 +4035,62 @@ mod tests {
         session::Target::from_steam(name.to_owned(), 42, pid, vec![pid], None, None, None)
     }
 
+    fn other_summary_test_game() -> session::Target {
+        let pid = i32::MAX as u32 - 1;
+        session::Target::from_steam("Game B".into(), 43, pid, vec![pid], None, None, None)
+    }
+
+    /// Reads ten frames a second more at every tick, so that the average of a
+    /// summary shows which ticks it holds.
+    #[derive(Default)]
+    struct CountingTestCollector {
+        pid: Option<u32>,
+        ticks: u32,
+    }
+
+    impl Collector for CountingTestCollector {
+        fn dataset(&self) -> &'static str {
+            "rigsignal.frame"
+        }
+
+        fn set_game_pid(&mut self, pid: Option<u32>) {
+            self.pid = pid;
+        }
+
+        fn collect(&mut self) -> Result<Option<Value>> {
+            self.ticks += 1;
+            let fps = f64::from(self.ticks * 10);
+            Ok(self
+                .pid
+                .map(|_| json!({"rigsignal": {"fps": {"avg_1s": fps}}})))
+        }
+    }
+
     async fn spooled_summaries(detections: Vec<Option<session::Target>>) -> Result<Vec<Value>> {
-        let mut session = session::SessionManager::new_with_label(Some("summary-test".into()));
+        let session = session::SessionManager::new_with_label(Some("summary-test".into()));
+        let collector = Box::new(SummaryTestCollector(None));
+        let (lines, _) = session_stream_of_run(session, collector, detections, 0).await?;
+        Ok(summaries_of(lines))
+    }
+
+    /// The summaries among the lines of a session stream.
+    fn summaries_of(lines: Vec<Value>) -> Vec<Value> {
+        lines
+            .into_iter()
+            .filter(|doc| doc.pointer("/rigsignal/summary").is_some())
+            .collect()
+    }
+
+    /// Run one detection per tick, then shut down. The spool refuses the first
+    /// `refused` summaries and takes every other line. Returns the lines of the
+    /// session stream, and how many summaries its file held when the shutdown
+    /// was asked for.
+    async fn session_stream_of_run(
+        mut session: session::SessionManager,
+        collector: Box<dyn Collector>,
+        detections: Vec<Option<session::Target>>,
+        refused: usize,
+    ) -> Result<(Vec<Value>, usize)> {
         let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
         session.set_session_json_path(dir.0.join("session-state").join("session.json"));
         let cfg = config::Config {
@@ -3869,8 +4104,11 @@ mod tests {
             privacy: Default::default(),
             session: Default::default(),
         };
-        let spool_writer = SpoolWriter::new(&cfg.output.spool_dir, 0, 0, 72)?;
+        let mut spool_writer = SpoolWriter::new(&cfg.output.spool_dir, 0, 0, 72)?;
+        spool_writer.refused_summaries = refused;
         let spool_dir = cfg.output.spool_dir.clone();
+        let active = spool_dir.join("rigsignal-session.ndjson.tmp");
+        let mut before_shutdown = 0;
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let mut shutdown_tx = Some(shutdown_tx);
         let mut detections = detections.into_iter();
@@ -3881,15 +4119,20 @@ mod tests {
                 es_health: Default::default(),
                 host_snapshot: json!({}),
                 hostname: "test-host".into(),
-                collectors: vec![Box::new(SummaryTestCollector(None))],
+                collectors: vec![collector],
                 session,
                 #[cfg(target_os = "linux")]
                 remote_connections_tailer: None,
             },
             shutdown_rx,
             |session| {
+                // The paused clock doesn't stop the wall clock, which stamps the
+                // lines: keep the ticks apart on it.
+                std::thread::sleep(std::time::Duration::from_millis(2));
                 let detected = detections.next().expect("polled after shutdown");
                 if detections.len() == 0 {
+                    let written = std::fs::read_to_string(&active).unwrap_or_default();
+                    before_shutdown = written.matches("\"summary\":").count();
                     shutdown_tx.take().unwrap().send(()).unwrap();
                 }
                 session.observe_detected_target(detected, std::time::Instant::now())
@@ -3897,7 +4140,7 @@ mod tests {
         )
         .await?;
 
-        let mut summaries = Vec::new();
+        let mut lines = Vec::new();
         for entry in std::fs::read_dir(spool_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("ndjson") {
@@ -3905,12 +4148,226 @@ mod tests {
             }
             for line in std::fs::read_to_string(path)?.lines() {
                 let doc: Value = serde_json::from_str(line)?;
-                if doc.pointer("/rigsignal/summary/duration_s").is_some() {
-                    summaries.push(doc);
+                if doc["data_stream"]["dataset"] == "rigsignal.session" {
+                    lines.push(doc);
                 }
             }
         }
-        Ok(summaries)
+        Ok((lines, before_shutdown))
+    }
+
+    /// The summaries of a run with counting readings and automatic labels, and
+    /// how many of them the stream held before the shutdown.
+    async fn counted_run(
+        detections: Vec<Option<session::Target>>,
+        refused: usize,
+    ) -> Result<(Vec<Value>, usize)> {
+        let session = session::SessionManager::new();
+        let collector = Box::<CountingTestCollector>::default();
+        let (lines, before_shutdown) =
+            session_stream_of_run(session, collector, detections, refused).await?;
+        Ok((summaries_of(lines), before_shutdown))
+    }
+
+    /// Game, average frame rate, number of readings and ordinal of each summary.
+    fn games_played(summaries: &[Value]) -> Vec<(&str, Option<f64>, u64, u64)> {
+        summaries
+            .iter()
+            .map(|doc| {
+                let fields = &doc["rigsignal"];
+                let summary = &fields["summary"];
+                (
+                    fields["game"]["name"].as_str().unwrap_or("no game"),
+                    summary["avg_fps"].as_f64(),
+                    summary["fps_coverage_s"].as_u64().unwrap_or(0),
+                    fields["session"]["sequence_number"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    /// Each summary carries the automatic label and the ordinal of its own game.
+    fn assert_own_labels(summaries: &[Value]) {
+        for doc in summaries {
+            let session = &doc["rigsignal"]["session"];
+            let label = session["label"].as_str().unwrap_or("no label");
+            let name = doc["rigsignal"]["game"]["name"].as_str().unwrap_or("");
+            let slug = session::slug_from_game_name(name);
+            let ordinal = session["sequence_number"].as_u64().unwrap_or(0);
+            assert!(label.starts_with(&format!("{slug}-")), "{name}: {label}");
+            assert!(label.ends_with(&format!("-{ordinal}")), "{name}: {label}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_exit_summary_is_written_once() -> Result<()> {
+        let game = Some(summary_test_game("Game A", i32::MAX as u32));
+        // Shutdown in the tick of the exit and after an idle tick, with one
+        // refusal and with two.
+        let runs = [(3, 1), (4, 1), (3, 2), (4, 2)];
+        for (ordinal, (ticks, refused)) in (1..).zip(runs) {
+            let mut detections = vec![game.clone(), game.clone()];
+            detections.resize(ticks, None);
+            let (summaries, _) = counted_run(detections, refused).await?;
+            let expected = [("Game A", Some(15.0), 2, ordinal)];
+            assert_eq!(games_played(&summaries), expected);
+            assert_own_labels(&summaries);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_exit_summary_is_written_while_idle() -> Result<()> {
+        let game = Some(summary_test_game("Game A", i32::MAX as u32));
+        let mut detections = vec![game.clone(), game];
+        detections.resize(10, None);
+        // Refused at the exit and at three more attempts.
+        let (summaries, before_shutdown) = counted_run(detections, 4).await?;
+        assert_eq!(games_played(&summaries), [("Game A", Some(15.0), 2, 1)]);
+        assert_eq!(before_shutdown, 1);
+        assert_own_labels(&summaries);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_exit_summary_outlives_the_next_game() -> Result<()> {
+        let game_a = Some(summary_test_game("Game A", i32::MAX as u32));
+        let game_b = Some(other_summary_test_game());
+        let detections = vec![game_a.clone(), game_a, None, None, game_b.clone(), game_b];
+        // Taken before the next game starts, and only after it has started.
+        for (ordinal, refused) in (1..).zip([1, 4]) {
+            let (summaries, _) = counted_run(detections.clone(), refused).await?;
+            let expected = [
+                ("Game A", Some(15.0), 2, ordinal),
+                ("Game B", Some(55.0), 2, ordinal),
+            ];
+            assert_eq!(games_played(&summaries), expected);
+            assert_own_labels(&summaries);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_exit_summary_outlives_a_second_run_of_the_same_game() -> Result<()> {
+        let first = Some(summary_test_game("Game A", i32::MAX as u32));
+        let second = Some(summary_test_game("Game A", i32::MAX as u32 - 1));
+        let mut detections = vec![first.clone(), first, None];
+        detections.resize(6, second);
+        let (summaries, _) = counted_run(detections, 1).await?;
+        let expected = [("Game A", Some(15.0), 2, 1), ("Game A", Some(50.0), 3, 2)];
+        assert_eq!(games_played(&summaries), expected);
+        assert_own_labels(&summaries);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_switch_writes_a_summary_for_each_game() -> Result<()> {
+        // Without a Steam id, the name alone tells two games of one process apart.
+        let heroic = |name: &str| session::Target {
+            source: session::TargetSource::Heroic,
+            steam_app_id: None,
+            launcher: Some("Heroic".into()),
+            ..summary_test_game(name, i32::MAX as u32)
+        };
+        let steam = summary_test_game("Game A", i32::MAX as u32);
+        let pairs = [
+            (steam, other_summary_test_game()),
+            (heroic("Game A"), heroic("Game B")),
+        ];
+        for (pair, (game_a, game_b)) in (0..).zip(pairs) {
+            // Second pass: the spool refuses A's summary in the tick of the switch.
+            for (ordinal, refused) in (2 * pair + 1..).zip([0, 1]) {
+                let mut detections = vec![Some(game_a.clone()), Some(game_a.clone())];
+                detections.resize(5, Some(game_b.clone()));
+                let (summaries, _) = counted_run(detections, refused).await?;
+                let expected = [
+                    ("Game A", Some(15.0), 2, ordinal),
+                    ("Game B", Some(40.0), 3, ordinal),
+                ];
+                assert_eq!(games_played(&summaries), expected);
+                assert_own_labels(&summaries);
+                for (summary, game) in summaries.iter().zip([&game_a, &game_b]) {
+                    let expected = Value::Object(session::target_to_game_doc(game));
+                    assert_eq!(summary["rigsignal"]["game"], expected);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_switch_and_shutdown_in_one_tick_write_both_games() -> Result<()> {
+        let game_a = Some(summary_test_game("Game A", i32::MAX as u32));
+        let detections = vec![game_a.clone(), game_a, Some(other_summary_test_game())];
+        let (summaries, _) = counted_run(detections, 0).await?;
+        let expected = [("Game A", Some(15.0), 2, 1), ("Game B", Some(30.0), 1, 1)];
+        assert_eq!(games_played(&summaries), expected);
+        assert_own_labels(&summaries);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn switch_back_at_the_next_scan_writes_three_summaries() -> Result<()> {
+        let game_a = Some(summary_test_game("Game A", i32::MAX as u32));
+        let game_b = Some(other_summary_test_game());
+        let detections = vec![game_a.clone(), game_a.clone(), game_b, game_a];
+        let (summaries, _) = counted_run(detections, 0).await?;
+        let expected = [
+            ("Game A", Some(15.0), 2, 1),
+            ("Game B", Some(30.0), 1, 1),
+            ("Game A", Some(40.0), 1, 2),
+        ];
+        assert_eq!(games_played(&summaries), expected);
+        assert_own_labels(&summaries);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_lines_of_a_switch_differ_in_their_millisecond() -> Result<()> {
+        let game_a = Some(summary_test_game("Game A", i32::MAX as u32));
+        // Shutdown in the tick of the switch, and two ticks later.
+        for ticks in [3, 5] {
+            let mut detections = vec![game_a.clone(), game_a.clone()];
+            detections.resize(ticks, Some(other_summary_test_game()));
+            let session = session::SessionManager::new();
+            let collector = Box::<CountingTestCollector>::default();
+            let (lines, _) = session_stream_of_run(session, collector, detections, 0).await?;
+            // The first 23 characters of a time reach to its millisecond.
+            let times: std::collections::HashSet<&str> = lines
+                .iter()
+                .map(|doc| &doc["@timestamp"].as_str().expect("a time")[..23])
+                .collect();
+            assert_eq!(times.len(), lines.len(), "{lines:#?}");
+            // For each game one line at its detection and one summary.
+            assert_eq!(lines.len(), 4, "{lines:#?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_game_of_a_run_has_a_session_id_of_its_own() -> Result<()> {
+        let session = session::SessionManager::new();
+        let agent_id = session.session_id.clone();
+        let first = Some(summary_test_game("Game A", i32::MAX as u32));
+        let again = Some(summary_test_game("Game A", i32::MAX as u32 - 2));
+        let other = Some(other_summary_test_game());
+        let detections = vec![first.clone(), first, None, again, other];
+        let collector = Box::<CountingTestCollector>::default();
+        let (lines, _) = session_stream_of_run(session, collector, detections, 0).await?;
+        let ids: Vec<&str> = lines
+            .iter()
+            .map(|doc| doc["rigsignal"]["session"]["id"].as_str().expect("an id"))
+            .collect();
+        // For each game one line at its detection and one summary.
+        let [first, _, again, _, other, _] = ids[..] else {
+            panic!("{lines:#?}");
+        };
+        assert_eq!(ids, [first, first, again, again, other, other]);
+        // An agent that sees one game, as under `rigsignal run`, keeps one id.
+        assert_eq!(first, agent_id);
+        let distinct = std::collections::HashSet::from([first, again, other]);
+        assert_eq!(distinct.len(), 3, "{ids:?}");
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -3945,6 +4402,337 @@ mod tests {
         assert_eq!(summaries[0]["rigsignal"]["game"]["name"], "Game B");
         assert_eq!(summaries[0]["rigsignal"]["summary"]["avg_fps"], 60.0);
         Ok(())
+    }
+
+    /// The upscaler that a game's settings name after these detections of it. Each
+    /// has the pid that is measured and the one whose libraries are looked at. Only
+    /// this process, the one that runs the test, has an upscaler loaded.
+    #[cfg(target_os = "linux")]
+    async fn upscaler_told_after(game: &session::Target, pids: &[(u32, u32)]) -> Result<Value> {
+        use std::os::fd::AsRawFd;
+
+        let mut session = session::SessionManager::new();
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
+        session.set_session_json_path(dir.0.join("session.json"));
+        std::fs::create_dir(&dir.0)?;
+        let library = dir.0.join("libffx_fsr2_test.so");
+        std::fs::write(&library, "upscaler")?;
+        let library = std::fs::File::open(&library)?;
+        let (any, fd) = (std::ptr::null_mut(), library.as_raw_fd());
+        let mapped = unsafe { libc::mmap(any, 8, libc::PROT_READ, libc::MAP_PRIVATE, fd, 0) };
+        assert_ne!(mapped, libc::MAP_FAILED);
+
+        let snapshot = json!({});
+        let mut collection = SessionCollection::new(&snapshot, "test-host", None);
+        for &(pid, library_pid) in pids {
+            let game = session::Target {
+                pid,
+                library_pid,
+                ..game.clone()
+            };
+            let event = session.observe_detected_target(Some(game), std::time::Instant::now());
+            collection
+                .handle_event(event, &mut session, &mut [], async |_| true)
+                .await;
+        }
+        unsafe { libc::munmap(mapped, 8) };
+        let settings = json!(session.settings_overlay);
+        let upscaler = &settings["rigsignal"]["settings"]["upscaler"];
+        Ok(upscaler["tech"].clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn libraries_are_looked_at_in_the_process_of_0_4_0() -> Result<()> {
+        let (this, nobody) = (std::process::id(), i32::MAX as u32);
+        let steam = summary_test_game("Game A", nobody);
+        let told = [
+            upscaler_told_after(&steam, &[(nobody, this)]).await?,
+            upscaler_told_after(&steam, &[(this, nobody)]).await?,
+        ];
+        assert_eq!(told, [json!("fsr"), Value::Null]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn libraries_are_looked_at_again_when_0_4_0_would() -> Result<()> {
+        let (this, nobody) = (std::process::id(), i32::MAX as u32);
+        let steam = summary_test_game("Game A", nobody);
+        let heroic = session::Target {
+            source: session::TargetSource::Heroic,
+            steam_app_id: None,
+            launcher: Some("Heroic".into()),
+            ..steam.clone()
+        };
+        let told = [
+            // From a launcher to the game's own process, as on Windows too.
+            upscaler_told_after(&heroic, &[(nobody, nobody), (this, this)]).await?,
+            // Another process is measured, and that of agent 0.4.0 stays the same.
+            upscaler_told_after(&steam, &[(nobody, nobody), (this, nobody)]).await?,
+        ];
+        assert_eq!(told, [json!("fsr"), Value::Null]);
+        Ok(())
+    }
+
+    /// The collectors and the session file follow a game into another process. Its
+    /// id, its number and what was read so far stay.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn another_process_of_a_game_is_no_new_start() -> Result<()> {
+        let mut session = session::SessionManager::new();
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
+        let session_file = dir.0.join("session.json");
+        session.set_session_json_path(session_file.clone());
+        let snapshot = json!({});
+        let mut collection = SessionCollection::new(&snapshot, "test-host", None);
+        let mut collectors: Vec<Box<dyn Collector>> = vec![Box::new(SummaryTestCollector(None))];
+        let mut detected = 0;
+        let mut summaries = 0;
+        let mut count = async |document| {
+            match document {
+                SessionEventDocument::GameDetected(_) => detected += 1,
+                SessionEventDocument::Summary(_) => summaries += 1,
+            }
+            true
+        };
+        let mut sessions = Vec::new();
+        for pid in [i32::MAX as u32, std::process::id()] {
+            collection.session_tick += 1;
+            let game = Some(summary_test_game("Game A", pid));
+            let event = session.observe_detected_target(game, std::time::Instant::now());
+            collection
+                .handle_event(event, &mut session, &mut collectors, &mut count)
+                .await;
+            let reading = collectors[0].collect()?.expect("a reading");
+            assert_eq!(reading["rigsignal"]["pid"], pid);
+            collection.acc.update(&[reading]);
+            let written = std::fs::read_to_string(&session_file)?;
+            let written: Value = serde_json::from_str(&written)?;
+            assert_eq!(written["game_pid"], pid);
+            let known = collection.last_known_game.as_ref().map(|game| game.pid);
+            assert_eq!(known, Some(pid));
+            // The id, the label and the number.
+            sessions.push(session.base_doc("test-host")["rigsignal"]["session"].take());
+        }
+        assert_eq!(sessions[0], sessions[1]);
+        // One line at the detection, no summary, and both readings are kept.
+        let readings = collection.acc.fps_samples.len();
+        assert_eq!((detected, summaries, readings), (1, 0, 2));
+        Ok(())
+    }
+
+    /// Runs the agent over these scans of a stand-in for /proc, one at each tick,
+    /// and one more that finds nothing. That must be one play: one id, one line
+    /// at the detection and one summary with the readings of all scans, while the
+    /// scans measure the processes with these pids.
+    #[cfg(unix)]
+    async fn assert_one_play(scans: &[&[session::FakeProcess]], pids: &[u32]) -> Result<()> {
+        let mut detections = session::detections_of(scans);
+        let measured: Vec<u32> = detections.iter().flatten().map(|game| game.pid).collect();
+        detections.push(None);
+        let session = session::SessionManager::new();
+        let collector = Box::<CountingTestCollector>::default();
+        let (lines, _) = session_stream_of_run(session, collector, detections, 0).await?;
+        let ids: std::collections::HashSet<String> = lines
+            .iter()
+            .map(|doc| doc["rigsignal"]["session"]["id"].to_string())
+            .collect();
+        let counts = (lines.len(), ids.len());
+        let summaries = summaries_of(lines);
+        // The readings are 10, 20, 30 and so on.
+        let average = 5.0 * (scans.len() + 1) as f64;
+        let name = format!("App {}", session::GAME);
+        let play = (name.as_str(), Some(average), scans.len() as u64, 1);
+        let found = (measured.as_slice(), counts, games_played(&summaries));
+        assert_eq!(found, (pids, (2, 1), vec![play]));
+        Ok(())
+    }
+
+    /// Proton's own processes, which run as long as anything of a game does.
+    #[cfg(unix)]
+    fn proton() -> [session::FakeProcess; 2] {
+        let python = "/usr/bin/python3.11";
+        let services = r"C:\windows\system32\services.exe";
+        [
+            (session::GAME, 5_000_100, python, "python3", 7_000),
+            session::in_wine(5_000_102, services, 3_000),
+        ]
+    }
+
+    /// The game itself, or a program that starts it, from the game's folder.
+    #[cfg(unix)]
+    fn from_folder(pid: u32, pages: u64) -> session::FakeProcess {
+        session::in_wine(pid, r"Z:\x\steamapps\common\Bar\Bar.exe", pages)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn crash_reporter_that_outlives_the_game_leaves_its_readings() -> Result<()> {
+        let [python, services] = proton();
+        let reporter = r"Z:\x\steamapps\common\Bar\CrashReporter.exe";
+        let reporter = session::in_wine(5_000_104, reporter, 12_000);
+        let game = from_folder(5_000_110, 1_500_000);
+        let scans: [&[session::FakeProcess]; 5] = [
+            &[python, services, reporter, game],
+            &[python, services, reporter, game],
+            &[python, services, reporter, game],
+            &[python, services, reporter],
+            &[python, services, reporter],
+        ];
+        let pids = [5_000_110, 5_000_110, 5_000_110, 5_000_104, 5_000_104];
+        assert_one_play(&scans, &pids).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn starter_that_hands_over_to_a_client_outside_is_one_play() -> Result<()> {
+        let [python, services] = proton();
+        let starter = from_folder(5_000_104, 20_000);
+        let client = r"C:\Program Files (x86)\Shop\shop.exe";
+        let client = session::in_wine(5_000_106, client, 90_000);
+        let game = from_folder(5_000_110, 1_500_000);
+        let scans: [&[session::FakeProcess]; 6] = [
+            &[python, services, starter],
+            &[python, services, client],
+            &[python, services, client],
+            &[python, services, client],
+            &[python, services, client, game],
+            &[python, services, client, game],
+        ];
+        let pids = [
+            5_000_104, 5_000_100, 5_000_100, 5_000_100, 5_000_110, 5_000_110,
+        ];
+        assert_one_play(&scans, &pids).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn game_that_restarts_itself_is_one_play() -> Result<()> {
+        let [python, services] = proton();
+        let scans: [&[session::FakeProcess]; 5] = [
+            &[python, services, from_folder(5_000_110, 1_500_000)],
+            &[python, services, from_folder(5_000_110, 1_500_000)],
+            &[python, services],
+            &[python, services, from_folder(5_000_120, 1_500_000)],
+            &[python, services, from_folder(5_000_120, 1_500_000)],
+        ];
+        let pids = [5_000_110, 5_000_110, 5_000_100, 5_000_120, 5_000_120];
+        assert_one_play(&scans, &pids).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn game_from_outside_the_library_is_one_play_with_its_starter() -> Result<()> {
+        let [python, services] = proton();
+        let starter = from_folder(5_000_104, 20_000);
+        let game = session::in_wine(5_000_110, r"C:\Games\Bar\Bar.exe", 1_500_000);
+        let scans: [&[session::FakeProcess]; 4] = [
+            &[python, services, starter],
+            &[python, services, game],
+            &[python, services, game],
+            &[python, services, game],
+        ];
+        let pids = [5_000_104, 5_000_100, 5_000_100, 5_000_100];
+        assert_one_play(&scans, &pids).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn native_game_beside_the_watcher_of_the_launcher_is_one_play() -> Result<()> {
+        let of_game = |pid, exe, command, pages| (session::GAME, pid, exe, command, pages);
+        let game = of_game(5_000_110, "/x/steamapps/common/Foo/foo", "foo", 900_000);
+        // A shell that starts a new `sleep` each second.
+        let shell = of_game(5_000_120, "/usr/bin/dash", "/bin/sh", 300);
+        let sleep = |pid| of_game(pid, "/usr/bin/sleep", "sleep", 250);
+        let scans: [&[session::FakeProcess]; 4] = [
+            &[game, shell, sleep(5_000_121)],
+            &[game, shell, sleep(5_000_126)],
+            &[game, shell, sleep(5_000_131)],
+            &[shell, sleep(5_000_136)],
+        ];
+        let pids = [5_000_110, 5_000_110, 5_000_110, 5_000_136];
+        assert_one_play(&scans, &pids).await
+    }
+
+    /// One game from its start to its end: its summaries, and the fields of the
+    /// rows after it.
+    async fn summaries_and_idle_row(label: Option<String>) -> (Vec<Value>, Value) {
+        let mut session = session::SessionManager::new_with_label(label);
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
+        session.set_session_json_path(dir.0.join("session.json"));
+        let snapshot = json!({});
+        let mut collection = SessionCollection::new(&snapshot, "test-host", None);
+        let mut summaries = Vec::new();
+        let mut record_summary = async |document| {
+            if let SessionEventDocument::Summary(doc) = document {
+                summaries.push(doc);
+            }
+            true
+        };
+        for detected in [Some(summary_test_game("Game A", i32::MAX as u32)), None] {
+            collection.session_tick += 1;
+            let event = session.observe_detected_target(detected, std::time::Instant::now());
+            collection
+                .handle_event(event, &mut session, &mut [], &mut record_summary)
+                .await;
+        }
+        (summaries, session.base_doc("test-host"))
+    }
+
+    #[tokio::test]
+    async fn rows_after_a_game_carry_neither_its_label_nor_its_number() {
+        // A label given by hand stays.
+        let (summaries, idle) = summaries_and_idle_row(Some("by hand".into())).await;
+        for doc in summaries.iter().chain([&idle]) {
+            assert_eq!(doc["rigsignal"]["session"]["label"], "by hand");
+        }
+
+        let (summaries, idle) = summaries_and_idle_row(None).await;
+        assert_eq!(summaries.len(), 1, "{summaries:#?}");
+        assert_own_labels(&summaries);
+        assert!(idle["rigsignal"].get("game").is_none());
+        let idle = &idle["rigsignal"]["session"];
+        let label = idle["label"].as_str().expect("a label");
+        assert_eq!((&label[..5], idle.get("sequence_number")), ("idle-", None));
+    }
+
+    /// What the profile of one game sets must not reach the game after it.
+    #[tokio::test]
+    async fn settings_of_a_game_end_with_it_on_a_direct_change() {
+        use SessionEventDocument::{GameDetected, Summary};
+
+        let overlay = |settings: &Value| json!({"rigsignal": {"settings": settings}});
+        let by_hand = json!({"notes": "by hand"});
+        let of_game_a = json!({"notes": "by hand", "preset": "ultra"});
+        let mut session = session::SessionManager::new_with_label_and_settings(
+            Some("settings-test".into()),
+            Some(overlay(&by_hand)),
+        );
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(&session.session_id));
+        session.set_session_json_path(dir.0.join("session.json"));
+        let snapshot = json!({});
+        let mut collection =
+            SessionCollection::new(&snapshot, "test-host", Some(overlay(&by_hand)));
+        let mut settings = Vec::new();
+        let mut record_settings = async |document| {
+            let (GameDetected(doc) | Summary(doc)) = document;
+            settings.push(doc["rigsignal"]["settings"].clone());
+            true
+        };
+        let game_a = summary_test_game("Game A", i32::MAX as u32);
+        let game_b = other_summary_test_game();
+        for (detected, later) in [(game_a, &of_game_a), (game_b, &by_hand)] {
+            collection.session_tick += 1;
+            let event = session.observe_detected_target(Some(detected), std::time::Instant::now());
+            collection
+                .handle_event(event, &mut session, &mut [], &mut record_settings)
+                .await;
+            // As the profile of a game leaves them for the rest of it.
+            session.settings_overlay = Some(overlay(later));
+        }
+        // A's detection, A's summary, B's detection.
+        assert_eq!(settings, [by_hand.clone(), of_game_a, by_hand]);
     }
 
     #[test]
@@ -3982,6 +4770,242 @@ mod tests {
         let summary = &summary["rigsignal"]["summary"];
 
         assert_eq!(summary["fps_coverage_s"], summary["duration_s"]);
+    }
+
+    #[test]
+    fn summary_has_no_stutter_count_where_no_reading_had_one() {
+        let session = session::SessionManager::new();
+        let stutters = |acc: &SessionAccumulators| {
+            build_summary_doc(&session, &json!({}), "test-host", 10, acc, None)
+                .pointer("/rigsignal/summary/stutter_count")
+                .cloned()
+        };
+        let mut acc = SessionAccumulators::new();
+        assert_eq!(stutters(&acc), None);
+        let uncounted = json!({"rigsignal": {"fps": {"avg_1s": 60.0}}});
+        let counted = |n: i64| json!({"rigsignal": {"fps": {"avg_1s": 60.0, "stutter_count": n}}});
+        acc.update(std::slice::from_ref(&uncounted));
+        assert_eq!(stutters(&acc), None);
+        // A count of zero is a count, and a reading without one takes nothing back.
+        acc.update(&[counted(0)]);
+        assert_eq!(stutters(&acc), Some(json!(0)));
+        acc.update(&[counted(3)]);
+        acc.update(&[uncounted]);
+        assert_eq!(stutters(&acc), Some(json!(3)));
+    }
+
+    #[test]
+    fn summary_has_no_stutter_count_for_frames_from_two_sources() {
+        let session = session::SessionManager::new();
+        let stutters = |acc: &SessionAccumulators| {
+            build_summary_doc(&session, &json!({}), "test-host", 10, acc, None)
+                .pointer("/rigsignal/summary/stutter_count")
+                .cloned()
+        };
+        let mangohud = json!({"rigsignal": {
+            "session": {"capture_source": "mangohud"},
+            "fps": {"avg_1s": 60.0, "stutter_count": 2}
+        }});
+        let gamescope = json!({"rigsignal": {
+            "session": {"capture_source": "gamescope"},
+            "fps": {"avg_1s": 60.0}
+        }});
+        let mut acc = SessionAccumulators::new();
+        acc.update(std::slice::from_ref(&mangohud));
+        acc.update(std::slice::from_ref(&mangohud));
+        assert_eq!(stutters(&acc), Some(json!(4)));
+        // Gamescope's pipe appears: from here on nobody counts.
+        acc.update(&[gamescope]);
+        assert_eq!(stutters(&acc), None);
+        acc.update(&[mangohud]);
+        assert_eq!(stutters(&acc), None);
+    }
+
+    /// The summary of a run in which Gamescope reports on its pipe. Each report
+    /// comes with the milliseconds since the one before it, the first with those
+    /// since the reader read its first line. A line `test_passed_s=` before a
+    /// report lets so many more seconds pass for the reader. The run takes one
+    /// second for each tick, and two more for a reader that began late: a paused
+    /// clock would move neither the reader nor the time between reports.
+    #[cfg(target_os = "linux")]
+    async fn summary_of_gamescope_reports(
+        ticks: usize,
+        reports: &'static [(u64, &'static str)],
+    ) -> Result<Value> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        // One run after another: they measure real time.
+        static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _turn = TURN.lock().await;
+        let session = session::SessionManager::new_with_label(Some("gamescope-test".into()));
+        let name = format!("{}-gamescope", session.session_id);
+        let dir = SummaryTestDirectory(std::env::temp_dir().join(name));
+        let pipe_dir = dir.0.join("gamescope.live");
+        std::fs::create_dir_all(&pipe_dir)?;
+        let pipe = pipe_dir.join("stats.pipe");
+        let c_path = std::ffi::CString::new(pipe.as_os_str().as_bytes())?;
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // Opened for both, the pipe has its writer at once and nobody waits.
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)?;
+        // Stands in for the game: its environment holds the app id.
+        let mut game = std::process::Command::new("sleep")
+            .arg("60")
+            .env("SteamAppId", "42")
+            .spawn()?;
+        let detections = vec![Some(summary_test_game("Game A", game.id())); ticks + 2];
+        let collector = collectors::FrameCollector::with_runtime_dir(None, dir.0.clone());
+        let writer = std::thread::spawn(move || {
+            // Neither a rate nor a focus: the reader takes it and ignores it.
+            pipe.write_all(b"hello\n").unwrap();
+            let written = std::time::Instant::now();
+            let mut unread: libc::c_int = 1;
+            while unread > 0 {
+                assert!(written.elapsed().as_secs() < 10, "nobody reads the pipe");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let asked = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut unread) };
+                assert_eq!(asked, 0);
+            }
+            for (wait_ms, lines) in reports {
+                std::thread::sleep(std::time::Duration::from_millis(*wait_ms));
+                pipe.write_all(lines.as_bytes()).unwrap();
+            }
+            pipe
+        });
+        let run = session_stream_of_run(session, Box::new(collector), detections, 0).await;
+        let _pipe = writer.join().expect("every report is written");
+        game.kill()?;
+        game.wait()?;
+        let mut summaries = summaries_of(run?.0);
+        assert_eq!(summaries.len(), 1, "{summaries:#?}");
+        Ok(summaries.remove(0)["rigsignal"]["summary"].take())
+    }
+
+    /// The upper bounds leave room for a machine that is late, and stay below what
+    /// a wrong count gives.
+    #[cfg(target_os = "linux")]
+    fn assert_frames_and_coverage(
+        summary: &Value,
+        frames: std::ops::RangeInclusive<i64>,
+        coverage_s: std::ops::RangeInclusive<i64>,
+    ) {
+        let covered = summary["fps_coverage_s"].as_i64().expect("a coverage");
+        assert!(coverage_s.contains(&covered), "{summary}");
+        let total = summary["total_frames"].as_i64().expect("a frame total");
+        assert!(frames.contains(&total), "{summary}");
+        assert!(summary.get("stutter_count").is_none(), "{summary}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gamescope_reports_count_for_the_time_between_them() -> Result<()> {
+        // 300 frames in 2.5 seconds, twice.
+        let summary = summary_of_gamescope_reports(
+            7,
+            &[(2500, "fps=120\nfocus=42\n"), (2500, "fps=120\nfocus=42\n")],
+        )
+        .await?;
+        assert_frames_and_coverage(&summary, 570..=725, 5..=6);
+        assert_eq!(summary["avg_fps"], 120.0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn first_gamescope_report_counts_from_the_opening_of_the_pipe() -> Result<()> {
+        // Most of its 300 frames were drawn before the agent looked.
+        let summary = summary_of_gamescope_reports(2, &[(400, "fps=60\nfocus=42\n")]).await?;
+        assert_frames_and_coverage(&summary, 15..=59, 1..=1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gamescope_pause_counts_once_or_not_at_all() -> Result<()> {
+        // The report after the first pause holds it. The one after the second is
+        // below 1 FPS and is dropped, and its seconds go with it.
+        let summary = summary_of_gamescope_reports(
+            7,
+            &[
+                (500, "fps=100\nfocus=42\n"),
+                (3000, "fps=10\nfocus=42\n"),
+                (1500, "fps=0.5\nfocus=42\n"),
+                (500, "fps=100\nfocus=42\n"),
+            ],
+        )
+        .await?;
+        assert_frames_and_coverage(&summary, 115..=225, 4..=5);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn time_in_another_focus_is_not_the_games() -> Result<()> {
+        let summary = summary_of_gamescope_reports(
+            6,
+            &[
+                (500, "fps=100\nfocus=42\n"),
+                (1500, "fps=100\nfocus=7\n"),
+                (1500, "fps=100\nfocus=7\n"),
+                (500, "fps=100\nfocus=42\n"),
+            ],
+        )
+        .await?;
+        assert_frames_and_coverage(&summary, 85..=190, 1..=2);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn time_behind_a_picture_that_never_reports_is_not_the_games() -> Result<()> {
+        // A page in front draws 100 pictures in two minutes. That is too few for
+        // a report, so its time comes with the game's next one.
+        let summary = summary_of_gamescope_reports(
+            3,
+            &[
+                (500, "fps=100\nfocus=42\n"),
+                (500, "test_passed_s=121\nfps=2.47\nfocus=42\n"),
+                (500, "fps=100\nfocus=42\n"),
+            ],
+        )
+        .await?;
+        assert_frames_and_coverage(&summary, 85..=149, 1..=1);
+        assert_eq!(summary["avg_fps"], 100.0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn game_that_becomes_slow_loses_one_report_and_no_more() -> Result<()> {
+        // 12 FPS after 100 looks like another picture once. The next report has
+        // a slow one before it: 25.5 seconds, 306 frames.
+        let summary = summary_of_gamescope_reports(
+            3,
+            &[
+                (500, "fps=100\nfocus=42\n"),
+                (500, "test_passed_s=25\nfps=12\nfocus=42\n"),
+                (500, "test_passed_s=25\nfps=12\nfocus=42\n"),
+            ],
+        )
+        .await?;
+        assert_frames_and_coverage(&summary, 350..=450, 26..=27);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unlike_reports_of_one_tick_each_count_with_their_own_time() -> Result<()> {
+        // 330 frames in 11 seconds, then 300 in one. Their mean rate over the
+        // twelve seconds would be 1980.
+        const REPORTS: &str =
+            "test_passed_s=10\nfps=30\nfocus=42\ntest_passed_s=1\nfps=300\nfocus=42\n";
+        let summary = summary_of_gamescope_reports(2, &[(1000, REPORTS)]).await?;
+        assert_frames_and_coverage(&summary, 625..=720, 12..=13);
+        Ok(())
     }
 
     #[test]

@@ -6,14 +6,11 @@
 # Latest channel (mutable; resolves the current release payload)
 curl -sSfL https://mathewrj.github.io/RigSignal-Integration/install.sh | sh
 
-# Explicitly opt in to the privileged eBPF daemon on the latest channel
-curl -sSfL https://mathewrj.github.io/RigSignal-Integration/install.sh | sh -s -- --with-ebpf
-
 # Reproducible release (pins both the installer and payload)
 VERSION=<release-version>
 curl -sSfL "https://github.com/MathewRJ/RigSignal/releases/download/v${VERSION}/install.sh" | sh -s -- --version "${VERSION}"
 
-# Arch Linux / CachyOS / Manjaro (AUR, builds from source incl. eBPF)
+# Arch Linux / CachyOS / Manjaro (AUR, builds from source, agent only)
 yay -S rigsignal-git
 ```
 
@@ -32,8 +29,8 @@ rigsignal run %command%
 
 Data starts flowing to Elasticsearch the next time you launch a game.
 
-The default install is agent-only (`--no-ebpf`) and does not request `sudo`.
-To enable kernel telemetry later, rerun the installer with `--with-ebpf`.
+The installer installs the agent only and does not request `sudo`.
+No release since 0.3.4 contains the eBPF daemon: see [the eBPF guide](ebpf.md).
 
 ## Install the released asset bundle
 
@@ -275,9 +272,8 @@ Import. See [`docs/dashboards.md`](dashboards.md) for the current dashboard list
 
 ## Linux distro packages
 
-All distro packages below are **agent-only** — no eBPF daemon. If you want eBPF
-with a distro package, also run the one-line installer (above), or use AUR
-(which builds eBPF from source).
+All distro packages below are **agent-only** — no eBPF daemon. To use the daemon
+you build it yourself: see [the eBPF guide](ebpf.md).
 
 ### Arch Linux / CachyOS / Manjaro
 
@@ -287,7 +283,7 @@ Pre-built package from the release (agent only):
 sudo pacman -U rigsignal-0.4.0-1-x86_64.pkg.tar.zst
 ```
 
-Or AUR, which builds from source and includes eBPF:
+Or AUR, which builds from source (agent only):
 
 ```bash
 yay -S rigsignal-git
@@ -334,27 +330,30 @@ sudo rpm -i rigsignal-0.4.0-1.x86_64.rpm
 
 ### Building from source
 
-Requires Rust 1.77+ and the Aya eBPF toolchain:
+Requires Rust 1.77+:
 
 ```bash
 git clone https://github.com/MathewRJ/RigSignal.git
 cd RigSignal/src
 cargo build --release
-sudo cp target/release/rigsignal-agent /usr/local/bin/rigsignal-agent
+sudo cp ../target/release/rigsignal-agent /usr/local/bin/rigsignal-agent
 # Install the launcher wrapper as 'rigsignal'
 sudo install -Dm755 ../packaging/rigsignal-launcher.sh /usr/local/bin/rigsignal
 ```
 
-For the eBPF daemon (requires kernel 5.8+ and `CAP_BPF`):
+For the eBPF daemon (requires kernel 5.8+ and `CAP_BPF`, and `bpf-linker` to
+build it; see [the eBPF guide](ebpf.md)):
 
 ```bash
 cd RigSignal/ebpf
-RUSTFLAGS="" cargo xtask build-ebpf --release
-RUSTFLAGS="" cargo build --release
+cargo xtask build-ebpf --release
+cargo build --release
 sudo cp target/release/rigsignal-ebpf /usr/local/bin/
-sudo install -m 644 target/bpfel-unknown-none/release/rigsignal-ebpf-probes \
-  /usr/lib/rigsignal/rigsignal-ebpf-probes
+sudo install -Dm644 target/bpfel-unknown-none/release/rigsignal-ebpf-probes \
+  /usr/local/lib/rigsignal/rigsignal-ebpf-probes
 ```
+
+Then copy `packaging/systemd/rigsignal-ebpf.user-install.service` from the source to `/etc/systemd/system/rigsignal-ebpf.service`, with the same rights as the two copies above, and run `rigsignal setup` again, which writes the config file that the service reads. These steps are not tested yet.
 
 ---
 
@@ -394,20 +393,8 @@ The agent ships all 8 metric streams regardless. MangoHud is only needed to popu
 `rigsignal.frame` (FPS, frame time, 1%/0.1% lows, stutter). All other streams (CPU, GPU,
 memory, storage, network, audio, power) work without it.
 
-To enable frame data, add to Steam launch options:
-
-```
-MANGOHUD=1 MANGOHUD_LOG=1 rigsignal run %command%
-```
-
-Or set globally in `~/.config/MangoHud/MangoHud.conf`:
-
-```ini
-log_duration=0
-output_folder=/tmp/MangoHud
-```
-
-See [`docs/steam-setup.md`](steam-setup.md) for detailed Steam integration instructions.
+To get frame data, see [`docs/steam-setup.md`](steam-setup.md): the launch line, the log folder and
+the two MangoHud settings.
 
 ---
 
@@ -419,14 +406,14 @@ For continuous collection even outside Steam:
 # User-level agent (no root, no eBPF)
 systemctl --user enable --now rigsignal-agent
 
+# Only for an eBPF daemon that you built and installed yourself (see ebpf.md):
 # System-level eBPF daemon (requires sudo, runs as root with CAP_BPF)
 sudo systemctl enable --now rigsignal-ebpf
 ```
 
-The AUR package installs these units. The one-line installer installs only the
-user agent by default; pass `--with-ebpf` to explicitly install and enable the
-privileged eBPF service. For manual installs, copy the unit files from the
-release tarball or `packaging/systemd/`.
+The AUR package and the one-line installer install only the user units, not the
+eBPF service (see [the eBPF guide](ebpf.md)). For manual installs, copy the
+agent's unit files from the release tarball or `packaging/systemd/`.
 
 > A tarball-installed `~/.config/systemd/user/rigsignal-agent.service` shadows
 > the packaged unit in `/usr/lib/systemd/user/`. Remove the leftover user unit

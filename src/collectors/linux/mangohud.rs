@@ -5,7 +5,8 @@
 /// using a stored file offset. Re-checks for a newer CSV file every 5 s.
 ///
 /// Returns None when no log is present, no new lines since last tick,
-/// or no valid fps rows in the new data.
+/// or no valid fps rows in the new data. Rows that stood in a log before the
+/// agent began to look are never read.
 ///
 /// Output fields (rigsignal.fps.*):
 ///   current            i64  — fps of last frame in window (int(fps_values[-1]))
@@ -25,9 +26,10 @@
 use crate::collectors::Collector;
 use anyhow::Result;
 use serde_json::Value;
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
@@ -92,6 +94,9 @@ pub struct MangoHudCollector {
     pub game_pid: Option<u32>,
     log_dir: PathBuf,
     log_path: Option<PathBuf>,
+    /// Identity of the files that were there when reading began, or were left
+    /// for a newer one, and how far each of them is not to be read again.
+    stood: HashMap<PathBuf, ((u64, u64), u64)>,
     file_pos: u64,
     tail: Vec<u8>,
     fps_col: Option<usize>,
@@ -106,7 +111,30 @@ pub struct MangoHudCollector {
 
 impl MangoHudCollector {
     pub fn new(game_pid: Option<u32>) -> Self {
-        Self::with_log_dir(game_pid, find_log_dir())
+        Self::at_agent_start(game_pid, find_log_dir())
+    }
+
+    /// The collector as the agent starts it, beside whatever logs are there.
+    pub(crate) fn at_agent_start(game_pid: Option<u32>, log_dir: PathBuf) -> Self {
+        let mut collector = Self::with_log_dir(game_pid, log_dir);
+        collector.begin_here();
+        collector
+    }
+
+    /// Read only what is logged from now on: older rows are no reading of now.
+    pub(crate) fn begin_here(&mut self) {
+        let entries = std::fs::read_dir(&self.log_dir).into_iter().flatten();
+        self.stood = entries
+            .flatten()
+            .filter_map(|entry| {
+                let metadata = entry.metadata().ok()?;
+                let file_id = (metadata.dev(), metadata.ino());
+                Some((entry.path(), (file_id, metadata.len())))
+            })
+            .collect();
+        self.reset_reader();
+        self.log_path = None;
+        self.last_check = None;
     }
 
     pub(crate) fn with_log_dir(game_pid: Option<u32>, log_dir: PathBuf) -> Self {
@@ -114,6 +142,7 @@ impl MangoHudCollector {
             game_pid,
             log_dir,
             log_path: None,
+            stood: HashMap::new(),
             file_pos: 0,
             tail: Vec::new(),
             fps_col: None,
@@ -141,6 +170,28 @@ impl MangoHudCollector {
         self.header_done = false;
         self.last_growth = Instant::now();
         self.skip_flushed_suffix = false;
+    }
+
+    /// Go to where the log stood, with the column layout from before that point.
+    /// If the header wasn't complete there, no row was either, and the log is
+    /// read from its first byte.
+    fn pass_over(&mut self, file: &File, stood: u64) -> std::io::Result<()> {
+        let mut before = BufReader::new(file).take(stood);
+        let mut line = Vec::new();
+        while !self.header_done {
+            line.clear();
+            before.read_until(b'\n', &mut line)?;
+            if line.last() != Some(&b'\n') {
+                return Ok(());
+            }
+            self.parse_rows(&line);
+        }
+        // The rest of a row that was half written then is no row of its own.
+        let mut last = [0_u8];
+        file.read_exact_at(&mut last, stood - 1)?;
+        self.skip_flushed_suffix = last[0] != b'\n';
+        self.file_pos = stood;
+        Ok(())
     }
 
     /// Consume complete lines plus, when requested, the final unterminated row.
@@ -199,6 +250,11 @@ impl MangoHudCollector {
         };
         let file_id = (metadata.dev(), metadata.ino());
         let size = metadata.len();
+        let stood = self
+            .stood
+            .get(path)
+            .filter(|(id, stood)| *id == file_id && *stood <= size)
+            .map(|(_, stood)| *stood);
         if self.file_id != Some(file_id) || size < self.observed_size {
             if self.file_id.is_some() && (rotating || !self.tail.is_empty()) {
                 // Score the held bytes under their old column layout. Mark the
@@ -207,6 +263,9 @@ impl MangoHudCollector {
                 return self.consume_chunk(Vec::new(), true);
             }
             self.reset_reader();
+            if stood.is_some_and(|stood| self.pass_over(&f, stood).is_err()) {
+                return vec![];
+            }
             self.file_id = Some(file_id);
         }
         if size != self.observed_size {
@@ -229,6 +288,11 @@ impl MangoHudCollector {
 
     fn read_new_rows(&mut self, rotating: bool) -> Vec<Vec<String>> {
         let chunk = self.read_chunk(rotating);
+        self.parse_rows(&chunk)
+    }
+
+    /// Take the column layout from the header, and return the rows after it.
+    fn parse_rows(&mut self, chunk: &[u8]) -> Vec<Vec<String>> {
         let mut rows: Vec<Vec<String>> = Vec::new();
 
         for line in chunk
@@ -413,6 +477,9 @@ impl Collector for MangoHudCollector {
                     return self.collect_log(false);
                 }
                 let last_tick = self.collect_log(true)?;
+                if let (Some(path), Some(file_id)) = (self.log_path.take(), self.file_id) {
+                    self.stood.insert(path, (file_id, self.file_pos));
+                }
                 self.reset_reader();
                 self.log_path = latest;
                 if last_tick.is_some() {
@@ -502,6 +569,112 @@ mod tests {
                 "frametime_cutoff_ms": 200.0, "frametime_sample_count": 1, "frametime_over_cutoff_count": 0
             })
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The number of rows in a reading, and the FPS of the last one.
+    fn rows_and_last_fps(reading: Option<Value>) -> Option<(u64, i64)> {
+        reading.map(|doc| {
+            let fps = &doc["rigsignal"]["fps"];
+            (
+                fps["frametime_sample_count"].as_u64().unwrap_or(0),
+                fps["current"].as_i64().expect("an FPS value"),
+            )
+        })
+    }
+
+    #[test]
+    fn logs_from_before_the_start_give_no_reading_and_a_new_one_gives_all() {
+        let dir = temp_log_dir();
+        let write = |name: &str, contents: &str, age_s: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            let log = OpenOptions::new().append(true).open(&path).unwrap();
+            log.set_modified(SystemTime::now() - Duration::from_secs(age_s))
+                .unwrap();
+            path
+        };
+        // The last row of a killed game often has no newline.
+        let old = format!(
+            "os,cpu\nLinux,test\nfps,frametime\n{}4,250",
+            "60,16\n".repeat(600)
+        );
+        write("older.csv", &old, 172_800);
+        let yesterday = write("yesterday.csv", &old, 86_400);
+        let mut c = MangoHudCollector::at_agent_start(None, dir.clone());
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), None);
+        // Nor when that row would count as finished, and nor from the log that
+        // is the newest one after yesterday's is gone.
+        c.last_growth -= Duration::from_secs(STALE_SECS);
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), None);
+        std::fs::remove_file(yesterday).unwrap();
+        c.last_check = None;
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), None);
+
+        write("today.csv", "fps,gpu,frametime\n90,0,11\n80,0,12\n", 0);
+        c.last_check = None;
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), Some((2, 80)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn log_that_grows_after_the_start_is_read_from_where_it_stood() {
+        let dir = temp_log_dir();
+        let path = dir.join("frame.csv");
+        let preamble = "os,cpu\nLinux,test\nfps,gpu,frametime\n";
+        let log = format!("{preamble}10,0,100\n20,0,50\n30,0,33\n40,0,25\n");
+        // The agent may start at any byte of the log. A row that was half there
+        // belongs to neither side.
+        for stood in 0..=log.len() {
+            std::fs::write(&path, &log[..stood]).unwrap();
+            let mut c = MangoHudCollector::at_agent_start(None, dir.clone());
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&log.as_bytes()[stood..])
+                .unwrap();
+            let rows = (preamble.len()..log.len())
+                .filter(|&at| log.as_bytes()[at - 1] == b'\n' && at >= stood)
+                .count() as u64;
+            let expected = (rows > 0).then_some((rows, 40));
+            let reading = rows_and_last_fps(c.collect().unwrap());
+            assert_eq!(reading, expected, "started at byte {stood}");
+            assert_eq!(rows_and_last_fps(c.collect().unwrap()), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn log_that_was_left_for_a_newer_one_is_read_on_from_there() {
+        let dir = temp_log_dir();
+        let create = |name: &str| std::fs::File::create(dir.join(name)).unwrap();
+        let age = |log: &std::fs::File| {
+            let before = SystemTime::now() - Duration::from_secs(60);
+            log.set_modified(before).unwrap();
+        };
+        let mut c = MangoHudCollector::with_log_dir(None, dir.clone());
+        let mut game = create("game.csv");
+        game.write_all(b"fps,gpu,frametime\n60,0,16\n50,0,20\n")
+            .unwrap();
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), Some((2, 50)));
+
+        // The shop's client logs beside the game, and each is the newest in turn.
+        age(&game);
+        let mut shop = create("shop.csv");
+        shop.write_all(b"fps,frametime\n40,25\n").unwrap();
+        c.last_check = None;
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), Some((1, 40)));
+
+        age(&shop);
+        game.write_all(b"70,0,14\n").unwrap();
+        c.last_check = None;
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), Some((1, 70)));
+
+        age(&game);
+        shop.write_all(b"30,33\n").unwrap();
+        c.last_check = None;
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), Some((1, 30)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

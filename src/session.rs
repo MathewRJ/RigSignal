@@ -15,9 +15,10 @@
 /// `steam_app_id` is optional (absent for non-Steam sources). `target_source`
 /// is new in B2.2 — daemon ignores it via default serde behaviour.
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -57,6 +58,8 @@ pub struct Target {
     pub source: TargetSource,
     pub display_name: String,
     pub pid: u32,
+    /// Whose libraries are looked at. On Linux not always `pid`, the one measured.
+    pub library_pid: u32,
     /// All PIDs that belong to this target — used by the eBPF daemon for TID filtering.
     pub all_pids: Vec<u32>,
     pub steam_app_id: Option<u32>,
@@ -81,6 +84,7 @@ impl Target {
             source: TargetSource::Steam,
             display_name: name,
             pid,
+            library_pid: pid,
             all_pids,
             steam_app_id: Some(steam_app_id),
             launcher: Some("Steam".to_string()),
@@ -89,6 +93,15 @@ impl Target {
             dxvk_version,
         }
     }
+
+    /// The Steam app id tells games apart; without one, the source and the name.
+    fn game(&self) -> (Option<u32>, Option<(TargetSource, &str)>) {
+        let named = (self.source, self.display_name.as_str());
+        (
+            self.steam_app_id,
+            self.steam_app_id.is_none().then_some(named),
+        )
+    }
 }
 
 // ── Session events ─────────────────────────────────────────────────────────────
@@ -96,13 +109,20 @@ impl Target {
 pub enum SessionEvent {
     NoChange,
     GameStarted(Target),
-    GameEnded(Target), // the target that just ended
+    GameEnded(Target),           // the target that just ended
+    GameChanged(Target, Target), // the one that ended, the one now running
+    /// The same game goes on, and this is the process to measure now.
+    GameMoved(Target),
 }
 
 // ── Session manager ────────────────────────────────────────────────────────────
 
 pub struct SessionManager {
+    /// One for each game. The first game of a run takes the one made at startup;
+    /// the time after a game keeps that game's.
     pub session_id: String,
+    /// Has a game taken `session_id`?
+    id_is_taken: bool,
     pub current_game: Option<Target>,
     /// Current label written to every doc. Auto-generated unless the user supplied
     /// a manual override via --label / [session].label in the config.
@@ -110,7 +130,7 @@ pub struct SessionManager {
     /// Priority at runtime:
     ///   1. Manual label (user override) — set once, never changed.
     ///   2. Auto game label: <slug>-<YYYYMMDD>-<N> — updated on game detection.
-    ///   3. Auto idle label: idle-<YYYYMMDD>-<HHMMSS> — set at startup, before any game.
+    ///   3. Auto idle label: idle-<YYYYMMDD>-<HHMMSS> — set at startup and after each game.
     pub label: Option<String>,
     /// True when the user explicitly set a label — prevents auto-generation from
     /// overwriting it on game detection.
@@ -127,6 +147,7 @@ pub struct SessionManager {
     /// Tracks the last time a "no game detected" message was logged, to throttle
     /// INFO noise while still giving visibility into detection health.
     last_no_game_log: Option<Instant>,
+    last_line_time: Cell<DateTime<Utc>>,
 }
 
 impl SessionManager {
@@ -158,6 +179,7 @@ impl SessionManager {
         };
         SessionManager {
             session_id: Uuid::new_v4().to_string(),
+            id_is_taken: false,
             current_game: None,
             label,
             label_is_manual,
@@ -167,7 +189,23 @@ impl SessionManager {
             session_json_path: session_json_file_path(),
             last_scan: None,
             last_no_game_log: None,
+            last_line_time: Cell::new(Utc::now()),
         }
+    }
+
+    /// The time of the next line of the session stream, each in a millisecond of
+    /// its own: of two lines in one, search refuses the second. But if the clock was
+    /// set back, by more than a second, its time counts.
+    pub(crate) fn next_line_time(&self) -> String {
+        let now = Utc::now();
+        let last = self.last_line_time.get();
+        let time = if last - now > chrono::Duration::seconds(1) {
+            now
+        } else {
+            now.max(last + chrono::Duration::milliseconds(1))
+        };
+        self.last_line_time.set(time);
+        time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
     }
 
     /// Poll for game changes. Scans /proc every 5s — cheaper than every tick.
@@ -180,7 +218,7 @@ impl SessionManager {
         }
         self.last_scan = Some(now);
 
-        self.observe_detected_target(scan_for_game(), now)
+        self.observe_detected_target(scan_for_game(self.current_game.as_ref()), now)
     }
 
     pub(crate) fn observe_detected_target(
@@ -205,6 +243,10 @@ impl SessionManager {
             }
 
             (None, Some(target)) => {
+                if self.id_is_taken {
+                    self.session_id = Uuid::new_v4().to_string();
+                }
+                self.id_is_taken = true;
                 // Auto-generate a game slug label unless the user set a manual one.
                 if !self.label_is_manual {
                     let slug = slug_from_game_name(&target.display_name);
@@ -235,19 +277,31 @@ impl SessionManager {
             }
 
             (Some(old), Some(new_target)) => {
-                if old.pid != new_target.pid || old.steam_app_id != new_target.steam_app_id {
-                    // Target changed (or switched) — treat as new start.
+                if old.game() != new_target.game() {
+                    // `current_game` stays empty: the new one starts afresh.
+                    SessionEvent::GameChanged(old, new_target)
+                } else if old.pid != new_target.pid {
+                    // The same game goes on in another process.
                     if let Err(e) = self.write_session_json(&new_target) {
                         tracing::warn!("Failed to write session.json: {}", e);
                     }
                     self.current_game = Some(new_target.clone());
-                    SessionEvent::GameStarted(new_target)
+                    SessionEvent::GameMoved(new_target)
                 } else {
                     // Same target — silently update all_pids (grows as Proton spins up threads).
                     self.current_game = Some(new_target);
                     SessionEvent::NoChange
                 }
             }
+        }
+    }
+
+    /// Label the time after a game as idle. Call it only once the summary of
+    /// that game is built: it carries the game's label.
+    pub(crate) fn drop_game_label(&mut self) {
+        if !self.label_is_manual {
+            self.label = Some(auto_label_idle());
+            self.sequence_number = None;
         }
     }
 
@@ -508,7 +562,21 @@ fn home_dir() -> Option<PathBuf> {
 
 // ── Session counter (B.8) ──────────────────────────────────────────────────────
 
+// Tests count in a file of their own, one for each test thread, never in the
+// user's file.
+#[cfg(test)]
+thread_local! {
+    static TEST_COUNTERS: PathBuf =
+        std::env::temp_dir().join(format!("rigsignal-test-{}", Uuid::new_v4()));
+}
+
+#[cfg(test)]
+fn counter_file_path() -> PathBuf {
+    TEST_COUNTERS.with(|dir| dir.join("session-counters.json"))
+}
+
 /// Path to the per-game-per-day session counter file.
+#[cfg(not(test))]
 fn counter_file_path() -> PathBuf {
     #[cfg(unix)]
     {
@@ -747,6 +815,438 @@ mod tests {
     }
 
     #[test]
+    fn another_game_is_a_change_and_another_process_is_a_move() {
+        let steam =
+            |id, pid| Target::from_steam("Game".into(), id, pid, vec![pid], None, None, None);
+        let now = Instant::now();
+        let mut session = SessionManager::new_with_label(Some("switch-test".into()));
+        session.set_session_json_path(tmp_counter_path().with_file_name("session.json"));
+        session.observe_detected_target(Some(steam(42, 1)), now);
+
+        let event = session.observe_detected_target(Some(steam(42, 2)), now);
+        assert!(matches!(event, SessionEvent::GameMoved(new) if new.pid == 2));
+        assert_eq!(session.current_game.as_ref().map(|game| game.pid), Some(2));
+
+        let event = session.observe_detected_target(Some(steam(43, 2)), now);
+        assert!(matches!(
+            event,
+            SessionEvent::GameChanged(old, new)
+                if old.steam_app_id == Some(42) && new.steam_app_id == Some(43)
+        ));
+        assert!(session.current_game.is_none());
+
+        // Without a Steam id the name decides, also in one process.
+        let heroic = |name: &str| Target {
+            source: TargetSource::Heroic,
+            display_name: name.into(),
+            steam_app_id: None,
+            ..steam(0, 2)
+        };
+        session.current_game = Some(heroic("A"));
+        let event = session.observe_detected_target(Some(heroic("A")), now);
+        assert!(matches!(event, SessionEvent::NoChange));
+        let event = session.observe_detected_target(Some(heroic("B")), now);
+        assert!(matches!(
+            event,
+            SessionEvent::GameChanged(old, new)
+                if old.display_name == "A" && new.display_name == "B"
+        ));
+    }
+
+    #[test]
+    fn each_game_of_a_run_has_an_id_and_the_session_file_names_it() {
+        let steam =
+            |id, pid| Target::from_steam("Game".into(), id, pid, vec![pid], None, None, None);
+        let now = Instant::now();
+        let file = tmp_counter_path().with_file_name("session.json");
+        let mut session = SessionManager::new_with_label(Some("id-test".into()));
+        session.set_session_json_path(file.clone());
+        // The agent's own id is the first; each new one gets the next number.
+        let mut ids = vec![session.session_id.clone()];
+        let mut numbers = Vec::new();
+        for detected in [
+            Some(steam(42, 1)),
+            Some(steam(42, 2)), // the same game in another process
+            None,
+            Some(steam(42, 3)), // the same game once more
+            Some(steam(43, 4)), // a direct change to another game
+        ] {
+            let event = session.observe_detected_target(detected, now);
+            if let SessionEvent::GameChanged(_, new) = event {
+                session.observe_detected_target(Some(new), now);
+            }
+            let id = session.session_id.clone();
+            if session.current_game.is_some() {
+                let written = std::fs::read_to_string(&file).unwrap();
+                let written: Value = serde_json::from_str(&written).unwrap();
+                assert_eq!(written["session_id"], id.as_str());
+            }
+            let known = ids.iter().position(|known| *known == id);
+            numbers.push(known.unwrap_or(ids.len()));
+            if known.is_none() {
+                ids.push(id);
+            }
+        }
+        assert_eq!(numbers, [0, 0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn line_after_a_clock_set_back_has_the_time_of_the_clock() {
+        let session = SessionManager::new();
+        let mut seconds_ahead = Vec::new();
+        for last_ahead_ms in [5_430_500, 3_500] {
+            let last = Utc::now() + chrono::Duration::milliseconds(last_ahead_ms);
+            session.last_line_time.set(last);
+            let time: DateTime<Utc> = session.next_line_time().parse().unwrap();
+            seconds_ahead.push((time - Utc::now()).num_seconds());
+        }
+        assert_eq!(seconds_ahead, [0, 0]);
+    }
+
+    #[test]
+    fn line_after_a_clock_a_little_behind_is_later_than_the_last() {
+        let session = SessionManager::new();
+        let mut last = Utc::now() + chrono::Duration::milliseconds(900);
+        session.last_line_time.set(last);
+        for _ in 0..3 {
+            let time: DateTime<Utc> = session.next_line_time().parse().unwrap();
+            assert!(time > last, "{time} after {last}");
+            last = time;
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn helpers_alone_name_the_app_with_the_lowest_pid() {
+        // Each map has an order of its own; the answer must not depend on it.
+        for _ in 0..64 {
+            let pids = HashMap::from([(7, vec![300, 301]), (9, vec![200]), (8, vec![400])]);
+            assert_eq!(lowest_pid_app_id(&pids), Some(9));
+        }
+        assert_eq!(lowest_pid_app_id(&HashMap::new()), None);
+    }
+
+    /// App id, pid, program, command line and memory in pages.
+    #[cfg(unix)]
+    pub(crate) type FakeProcess = (u32, u32, &'static str, &'static str, u64);
+
+    /// Two app ids that no real game has.
+    #[cfg(unix)]
+    pub(crate) const GAME: u32 = u32::MAX;
+    #[cfg(unix)]
+    const OTHER_GAME: u32 = u32::MAX - 1;
+
+    /// A Windows program: /proc names Wine's loader as the program of each.
+    #[cfg(unix)]
+    pub(crate) fn in_wine(pid: u32, command: &'static str, pages: u64) -> FakeProcess {
+        let loader = "/x/steamapps/common/Proton 9.0/files/bin/wine64-preloader";
+        (GAME, pid, loader, command, pages)
+    }
+
+    /// The app id and the pid that agent 0.4.0 names for a list, by a copy of its
+    /// rule: the first process that is no helper, else the one of the lowest pid.
+    #[cfg(unix)]
+    fn choice_of_0_4_0(processes: &[FakeProcess]) -> Option<(u32, u32)> {
+        let skip_contains = ["proton", "wine", "steam", "reaper"];
+        let skip_basename = "sh bash dash zsh fish ksh python python3 perl ruby node";
+        let is_helper = |program: &str| {
+            let exe = program.to_lowercase();
+            let basename = exe.rsplit('/').next().unwrap_or("");
+            skip_contains.iter().any(|w| exe.contains(w))
+                || skip_basename.split(' ').any(|w| w == basename)
+        };
+        let mut by_pid: Vec<&FakeProcess> = processes.iter().collect();
+        by_pid.sort_unstable_by_key(|process| process.1);
+        let representative = by_pid.iter().find(|process| !is_helper(process.2));
+        let named = representative.or(by_pid.first())?;
+        Some((named.0, named.1))
+    }
+
+    /// Scans a stand-in for /proc once for each list of processes. Returns what
+    /// each scan finds. No real process has a pid above five million. Every list of
+    /// the tests comes through here, and each must give the app id that agent 0.4.0
+    /// gives, and its process for the look at the libraries.
+    #[cfg(unix)]
+    pub(crate) fn detections_of(scans: &[&[FakeProcess]]) -> Vec<Option<Target>> {
+        let mut detections: Vec<Option<Target>> = Vec::new();
+        for processes in scans {
+            let proc = std::env::temp_dir().join(format!("gp-proc-test-{}", Uuid::new_v4()));
+            for (app_id, pid, exe, command, pages) in *processes {
+                let dir = proc.join(pid.to_string());
+                std::fs::create_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+                std::fs::write(dir.join("environ"), format!("SteamAppId={app_id}\0")).unwrap();
+                std::fs::write(dir.join("cmdline"), format!("{command}\0-w\0")).unwrap();
+                std::fs::write(dir.join("statm"), format!("9 {pages} 9 9 0 9 0\n")).unwrap();
+            }
+            let followed = detections.last().and_then(Option::as_ref);
+            let detected = scan_for_steam_game_in(&proc, followed);
+            let choice = detected
+                .as_ref()
+                .and_then(|game| Some((game.steam_app_id?, game.library_pid)));
+            assert_eq!(choice, choice_of_0_4_0(processes), "{processes:?}");
+            detections.push(detected);
+        }
+        detections
+    }
+
+    /// What each scan says of the game, and the pid it says it of.
+    #[cfg(unix)]
+    fn scan_events(scans: &[&[FakeProcess]]) -> Vec<(&'static str, u32)> {
+        let mut session = SessionManager::new_with_label(Some("scan-test".into()));
+        session.set_session_json_path(tmp_counter_path().with_file_name("session.json"));
+        let mut events = Vec::new();
+        for detected in detections_of(scans) {
+            let event = match session.observe_detected_target(detected, Instant::now()) {
+                SessionEvent::GameStarted(game) => ("started", game.pid),
+                SessionEvent::GameMoved(game) => ("moved", game.pid),
+                SessionEvent::GameEnded(game) => ("ended", game.pid),
+                SessionEvent::GameChanged(_, game) => {
+                    let pid = game.pid;
+                    session.observe_detected_target(Some(game), Instant::now());
+                    ("changed", pid)
+                }
+                SessionEvent::NoChange => ("no change", 0),
+            };
+            events.push(event);
+        }
+        events
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn native_steam_game_is_watched_itself_until_it_ends() {
+        let reaper = "/x/Steam/ubuntu12_32/reaper";
+        let reaper = (GAME, 5_000_100, reaper, "reaper", 900);
+        let game = "/x/steamapps/common/Foo/foo";
+        let game = (GAME, 5_000_110, game, "foo", 900_000);
+        // The launcher's watcher: a shell that starts a new `sleep` each second.
+        let shell = (GAME, 5_000_120, "/usr/bin/dash", "/bin/sh", 300);
+        let sleep = |pid| (GAME, pid, "/usr/bin/sleep", "sleep", 250);
+        let events = scan_events(&[
+            &[reaper, shell, sleep(5_000_121)],
+            &[reaper, shell, sleep(5_000_126)],
+            &[reaper, game, shell, sleep(5_000_131)],
+            &[reaper, game, shell, sleep(5_000_136)],
+            &[shell, sleep(5_000_141)],
+            &[shell, sleep(5_000_146)],
+            &[],
+        ]);
+        let expected = [
+            ("started", 5_000_121),
+            ("moved", 5_000_126),
+            ("moved", 5_000_110),
+            ("no change", 0),
+            ("moved", 5_000_141),
+            ("moved", 5_000_146),
+            ("ended", 5_000_146),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn proton_steam_game_is_watched_itself_until_it_ends() {
+        let python = (GAME, 5_000_100, "/usr/bin/python3.11", "python3", 7_000);
+        // Proton's starter names the game too, but behind its own name.
+        let starter = "C:\\windows\\system32\\steam.exe\0Z:\\x\\steamapps\\common\\Bar\\Bar.exe";
+        let starter = in_wine(5_000_101, starter, 4_000);
+        let services = in_wine(5_000_102, r"C:\windows\system32\services.exe", 3_000);
+        // A shop's client can stay when the game has ended.
+        let shop = in_wine(5_000_103, r"C:\Program Files (x86)\Shop\shop.exe", 90_000);
+        let reporter = r"Z:\x\steamapps\common\Bar\CrashReporter.exe";
+        let reporter = in_wine(5_000_104, reporter, 12_000);
+        let game = r"Z:\x\steamapps\common\Bar\Bar.exe";
+        let game = in_wine(5_000_110, game, 1_500_000);
+        let events = scan_events(&[
+            &[python, starter, services, shop],
+            &[python, starter, services, shop, reporter, game],
+            &[python, starter, services, shop, reporter, game],
+            &[python, services, shop],
+            &[services, shop],
+            &[],
+        ]);
+        let expected = [
+            ("started", 5_000_100),
+            ("moved", 5_000_110),
+            ("no change", 0),
+            ("moved", 5_000_100),
+            ("moved", 5_000_102),
+            ("ended", 5_000_102),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn process_of_a_game_is_left_only_for_one_of_twice_its_size() {
+        // Proton can show the library as drive S:, and a game can start its
+        // second process by the bare name.
+        let first = |pages| in_wine(5_000_110, r"S:\common\Baz\Baz.exe", pages);
+        let second = |pages| in_wine(5_000_120, "BazWorld.exe", pages);
+        let events = scan_events(&[
+            &[first(40_000), second(50_000)],
+            &[first(60_000), second(50_000)],
+            &[first(200_000), second(50_000)],
+        ]);
+        let expected = [
+            ("started", 5_000_120),
+            ("no change", 0),
+            ("moved", 5_000_110),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn game_that_stays_open_stays_the_game_while_another_comes_and_goes() {
+        let python = (GAME, 5_000_100, "/usr/bin/python3.11", "python3", 7_000);
+        let services = in_wine(5_000_102, r"C:\windows\system32\services.exe", 3_000);
+        let game = r"Z:\x\steamapps\common\Bar\Bar.exe";
+        let game = in_wine(5_000_110, game, 1_500_000);
+        let other = "/x/steamapps/common/Foo/foo";
+        let other = (OTHER_GAME, 5_000_210, other, "foo", 4_000_000);
+        let sleep = |pid| (OTHER_GAME, pid, "/usr/bin/sleep", "sleep", 250);
+        let events = scan_events(&[
+            &[python, services, game],
+            &[python, services, game, other, sleep(5_000_221)],
+            &[python, services, game, other, sleep(5_000_226)],
+            &[python, services, game],
+        ]);
+        let expected = [
+            ("started", 5_000_110),
+            ("no change", 0),
+            ("no change", 0),
+            ("no change", 0),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn crash_window_left_open_does_not_hide_the_next_proton_game() {
+        let of_other = |(_, pid, exe, command, pages): FakeProcess| {
+            // The same program, started for the other game.
+            (OTHER_GAME, pid, exe, command, pages)
+        };
+        let python = |pid| (GAME, pid, "/usr/bin/python3.11", "python3", 7_000);
+        let services = |pid| in_wine(pid, r"C:\windows\system32\services.exe", 3_000);
+        let game = |pid| in_wine(pid, r"Z:\x\steamapps\common\Bar\Bar.exe", 1_500_000);
+        let window = r"Z:\x\steamapps\common\Bar\CrashReportClient.exe";
+        let window = in_wine(5_000_104, window, 30_000);
+        let left = [services(5_000_102), window];
+        let next = [
+            of_other(python(5_000_200)),
+            of_other(services(5_000_202)),
+            of_other(game(5_000_210)),
+        ];
+        let events = scan_events(&[
+            &[python(5_000_100), left[0], left[1], game(5_000_110)],
+            &left,
+            &[left[0], left[1], next[0], next[1]],
+            &[left[0], left[1], next[0], next[1], next[2]],
+            &[left[0], left[1], next[0], next[1], next[2]],
+            &left,
+        ]);
+        let expected = [
+            ("started", 5_000_110),
+            ("moved", 5_000_104),
+            ("changed", 5_000_200),
+            ("moved", 5_000_210),
+            ("no change", 0),
+            ("changed", 5_000_104),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn crash_window_does_not_hide_a_native_game_with_the_launch_option() {
+        let python = (GAME, 5_000_100, "/usr/bin/python3.11", "python3", 7_000);
+        let services = in_wine(5_000_102, r"C:\windows\system32\services.exe", 3_000);
+        let window = r"Z:\x\steamapps\common\Bar\CrashReportClient.exe";
+        let window = in_wine(5_000_104, window, 30_000);
+        let game = r"Z:\x\steamapps\common\Bar\Bar.exe";
+        let game = in_wine(5_000_110, game, 1_500_000);
+        let other = "/x/steamapps/common/Foo/foo";
+        let other = (OTHER_GAME, 5_000_210, other, "foo", 900_000);
+        let shell = (OTHER_GAME, 5_000_220, "/usr/bin/dash", "/bin/sh", 300);
+        // The release knows the other game by this one alone.
+        let sleep = |pid| (OTHER_GAME, pid, "/usr/bin/sleep", "sleep", 250);
+        let events = scan_events(&[
+            &[python, services, window, game],
+            &[services, window],
+            &[services, window, other, shell, sleep(5_000_221)],
+            &[services, window, other, shell, sleep(5_000_226)],
+            &[services, window],
+        ]);
+        let expected = [
+            ("started", 5_000_110),
+            ("moved", 5_000_104),
+            ("changed", 5_000_210),
+            ("no change", 0),
+            ("changed", 5_000_104),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn helpers_left_over_from_one_game_hide_a_native_one_as_in_0_4_0() {
+        let services = in_wine(5_000_102, r"C:\windows\system32\services.exe", 3_000);
+        let game = r"Z:\x\steamapps\common\Bar\Bar.exe";
+        let game = in_wine(5_000_110, game, 1_500_000);
+        let reaper = "/x/Steam/ubuntu12_32/reaper";
+        let reaper = (OTHER_GAME, 5_000_200, reaper, "reaper", 900);
+        let other = "/x/steamapps/common/Foo/foo";
+        let other = (OTHER_GAME, 5_000_210, other, "foo", 900_000);
+        let events = scan_events(&[
+            &[services, game],
+            &[services],
+            &[services, reaper],
+            &[services, reaper, other],
+            &[reaper, other],
+        ]);
+        let expected = [
+            ("started", 5_000_110),
+            ("moved", 5_000_102),
+            ("no change", 0),
+            ("no change", 0),
+            ("changed", 5_000_210),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn steamvr_hides_a_native_game_and_no_proton_game_as_in_0_4_0() {
+        let monitor = "/x/steamapps/common/SteamVR/bin/linux64/vrmonitor";
+        let monitor = (250820, 5_000_110, monitor, "vrmonitor", 60_000);
+        let compositor = "/x/steamapps/common/SteamVR/bin/linux64/vrcompositor";
+        let compositor = (250820, 5_000_120, compositor, "vrcompositor", 200_000);
+        let native = "/x/steamapps/common/Foo/foo";
+        let native = (OTHER_GAME, 5_000_210, native, "foo", 350_000);
+        let python = (GAME, 5_000_300, "/usr/bin/python3.11", "python3", 7_000);
+        let game = r"Z:\x\steamapps\common\Bar\Bar.exe";
+        let game = in_wine(5_000_310, game, 350_000);
+        let events = scan_events(&[
+            &[monitor, compositor],
+            &[monitor, compositor],
+            &[monitor, compositor, native],
+            &[monitor, compositor, python, game],
+            &[monitor, compositor],
+        ]);
+        let expected = [
+            ("started", 5_000_120),
+            ("no change", 0),
+            ("no change", 0),
+            ("changed", 5_000_310),
+            ("changed", 5_000_120),
+        ];
+        assert_eq!(events, expected);
+    }
+
+    #[test]
     #[cfg(unix)]
     fn test_lutris_slug_to_title() {
         assert_eq!(
@@ -940,6 +1440,9 @@ mod tests {
     }
 }
 
+#[cfg(all(test, unix))]
+pub(crate) use tests::{detections_of, in_wine, FakeProcess, GAME};
+
 // ── Lutris detection (Unix only) ──────────────────────────────────────────────
 
 #[cfg(unix)]
@@ -1089,6 +1592,7 @@ pub(crate) fn scan_for_lutris_game() -> Option<Target> {
                 source: TargetSource::Lutris,
                 display_name: display_name.clone(),
                 pid,
+                library_pid: pid,
                 all_pids: matched_pids,
                 steam_app_id: None,
                 launcher,
@@ -1107,7 +1611,12 @@ pub(crate) fn scan_for_lutris_game() -> Option<Target> {
 /// Read /proc/{pid}/environ as a null-separated key=value store.
 #[cfg(unix)]
 fn read_environ(pid: u32) -> Option<HashMap<String, String>> {
-    let bytes = std::fs::read(format!("/proc/{}/environ", pid)).ok()?;
+    read_environ_in(std::path::Path::new("/proc"), pid)
+}
+
+#[cfg(unix)]
+fn read_environ_in(proc: &std::path::Path, pid: u32) -> Option<HashMap<String, String>> {
+    let bytes = std::fs::read(proc.join(pid.to_string()).join("environ")).ok()?;
     if bytes.is_empty() {
         return None;
     }
@@ -1437,6 +1946,7 @@ pub(crate) fn scan_for_heroic_game() -> Option<Target> {
                 source: TargetSource::Heroic,
                 display_name: title.clone(),
                 pid,
+                library_pid: pid,
                 all_pids,
                 steam_app_id: None,
                 launcher,
@@ -1607,6 +2117,7 @@ pub(crate) fn scan_for_bottles_game() -> Option<Target> {
             source: TargetSource::Bottles,
             display_name,
             pid,
+            library_pid: pid,
             all_pids,
             steam_app_id: None,
             launcher: Some("Bottles".to_string()),
@@ -1628,8 +2139,8 @@ pub(crate) fn scan_for_bottles_game() -> Option<Target> {
 /// On Windows this is a stub returning None until a Windows-native scanner
 /// is wired in (B3 follow-up: Steam registry + ETW game detection).
 #[cfg(unix)]
-pub fn scan_for_game() -> Option<Target> {
-    scan_for_steam_game()
+pub fn scan_for_game(followed: Option<&Target>) -> Option<Target> {
+    scan_for_steam_game(followed)
         .or_else(scan_for_lutris_game)
         .or_else(scan_for_heroic_game)
         .or_else(scan_for_bottles_game)
@@ -1638,32 +2149,83 @@ pub fn scan_for_game() -> Option<Target> {
 }
 
 #[cfg(windows)]
-pub fn scan_for_game() -> Option<Target> {
+pub fn scan_for_game(_followed: Option<&Target>) -> Option<Target> {
     crate::launchers_windows::scan_for_steam_game_windows()
         .or_else(crate::launchers_windows::scan_for_epic_game_windows)
         .or_else(crate::launchers_windows::scan_for_gog_game_windows)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn scan_for_game() -> Option<Target> {
+pub fn scan_for_game(_followed: Option<&Target>) -> Option<Target> {
     None
 }
 
-/// Scan /proc for a running Steam game. Returns the best candidate or None.
-/// Matches Python GameDetector._scan() exactly.
+/// The app id whose first process has the lowest pid. A `HashMap` has no order
+/// of its own: its first key can change from one scan to the next.
 #[cfg(unix)]
-pub(crate) fn scan_for_steam_game() -> Option<Target> {
-    let pids: Vec<u32> = std::fs::read_dir("/proc")
+fn lowest_pid_app_id(pids_by_appid: &HashMap<u32, Vec<u32>>) -> Option<u32> {
+    pids_by_appid
+        .iter()
+        .min_by_key(|(_, pids)| pids.first().copied())
+        .map(|(&app_id, _)| app_id)
+}
+
+/// Does this process run a program from the folder of a Steam game? For Wine's
+/// loader that is the first word of the command line. Steam keeps its own tools
+/// beside the games. Proton can show a library as drive S:, and Windows programs
+/// can start each other by a name without a folder.
+#[cfg(unix)]
+fn is_from_game_folder(proc: &std::path::Path, pid: u32) -> bool {
+    let dir = proc.join(pid.to_string());
+    let exe = std::fs::read_link(dir.join("exe")).unwrap_or_default();
+    let mut program = exe.to_string_lossy().to_lowercase();
+    let name = program.rsplit('/').next().unwrap_or("");
+    if name.starts_with("wine") {
+        let command = std::fs::read(dir.join("cmdline")).unwrap_or_default();
+        let first_word = command.split(|&b| b == 0).next().unwrap_or(&[]);
+        program = String::from_utf8_lossy(first_word).to_lowercase();
+        program = program.replace('\\', "/");
+    }
+    let tools = ["proton", "steamlinuxruntime", "steamworks shared"];
+    let in_library = program
+        .split_once("/steamapps/common/")
+        .or_else(|| program.split_once("s:/common/"));
+    match in_library {
+        Some((_, path)) => !tools.iter().any(|tool| path.starts_with(tool)),
+        None => program.ends_with(".exe") && !program.starts_with('/') && !program.contains(':'),
+    }
+}
+
+/// The memory a process holds, in pages; 0 if it can't be read.
+#[cfg(unix)]
+fn resident_pages(proc: &std::path::Path, pid: u32) -> u64 {
+    std::fs::read_to_string(proc.join(pid.to_string()).join("statm"))
+        .ok()
+        .and_then(|statm| statm.split_whitespace().nth(1)?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Scan /proc for a running Steam game. Returns the best candidate or None.
+#[cfg(unix)]
+pub(crate) fn scan_for_steam_game(followed: Option<&Target>) -> Option<Target> {
+    scan_for_steam_game_in(std::path::Path::new("/proc"), followed)
+}
+
+/// The scan of a given folder. `followed` is the game that the last scan found.
+#[cfg(unix)]
+fn scan_for_steam_game_in(proc: &std::path::Path, followed: Option<&Target>) -> Option<Target> {
+    let mut pids: Vec<u32> = std::fs::read_dir(proc)
         .ok()?
         .filter_map(|e| e.ok())
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .collect();
+    pids.sort_unstable(); // the order of /proc, in any other folder too
 
     let mut representative: Option<(u32, HashMap<String, String>)> = None;
     let mut all_pids_by_appid: HashMap<u32, Vec<u32>> = HashMap::new();
 
     for &pid in &pids {
-        let env = match read_environ(pid) {
+        let env = match read_environ_in(proc, pid) {
             Some(e) => e,
             None => continue,
         };
@@ -1682,7 +2244,7 @@ pub(crate) fn scan_for_steam_game() -> Option<Target> {
         // subshell inherits Steam env vars and would otherwise be misidentified
         // as the game, preventing correct game-exit detection.
         if representative.is_none() {
-            let exe_path = std::fs::read_link(format!("/proc/{}/exe", pid))
+            let exe_path = std::fs::read_link(proc.join(pid.to_string()).join("exe"))
                 .ok()
                 .and_then(|p| Some(p.to_string_lossy().to_lowercase()))
                 .unwrap_or_default();
@@ -1716,10 +2278,10 @@ pub(crate) fn scan_for_steam_game() -> Option<Target> {
             .unwrap_or(0u32);
         (rep_pid, rep_env, app_id)
     } else {
-        // All were helpers — use first pid of first app_id.
-        let app_id = *all_pids_by_appid.keys().next()?;
+        // All were helpers — the app id must not change from scan to scan.
+        let app_id = lowest_pid_app_id(&all_pids_by_appid)?;
         let first_pid = all_pids_by_appid[&app_id][0];
-        let env = read_environ(first_pid).unwrap_or_default();
+        let env = read_environ_in(proc, first_pid).unwrap_or_default();
         (first_pid, env, app_id)
     };
 
@@ -1732,7 +2294,18 @@ pub(crate) fn scan_for_steam_game() -> Option<Target> {
         .cloned()
         .unwrap_or_else(|| vec![pid]);
 
-    Some(Target::from_steam(
+    // Whose memory: the biggest program from the game's folder, the one measured
+    // last counting double, else the process above. No start or end hangs on it.
+    let programs: Vec<(u32, u64)> = all_pids
+        .iter()
+        .filter(|&&pid| is_from_game_folder(proc, pid))
+        .map(|&pid| {
+            let weight = 1 + u64::from(followed.is_some_and(|game| game.pid == pid));
+            (pid, weight * resident_pages(proc, pid))
+        })
+        .collect();
+
+    let mut target = Target::from_steam(
         name,
         app_id,
         pid,
@@ -1740,7 +2313,9 @@ pub(crate) fn scan_for_steam_game() -> Option<Target> {
         graphics_api,
         proton_version,
         dxvk_version,
-    ))
+    );
+    target.pid = crate::launchers_windows::choose_primary_pid(&programs).unwrap_or(pid);
+    Some(target)
 }
 
 // ── User-specified target ──────────────────────────────────────────────────────
@@ -1812,6 +2387,7 @@ pub fn resolve_user_target(
         source: TargetSource::UserSpecified,
         display_name,
         pid,
+        library_pid: pid,
         all_pids: vec![pid],
         steam_app_id: None,
         launcher: Some("User-specified".to_string()),

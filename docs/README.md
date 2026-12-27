@@ -6,16 +6,17 @@ Release manifests intentionally exclude `release-assets.json` and any self-sidec
 > For installation, quick start, and project overview, see the [project README](https://github.com/MathewRJ/RigSignal#readme).
 
 RigSignal collects gaming performance telemetry — FPS, GPU/CPU metrics, frame timing
-percentiles, audio, storage, network, power, and kernel-level scheduler and I/O data via
-eBPF — and ships it to Elasticsearch so you can understand why a game performs the way
-it does, not just that it stuttered.
+percentiles, audio, storage, network, and power — and ships it to Elasticsearch so you
+can understand why a game performs the way it does, not just that it stuttered.
+Kernel-level scheduler and I/O data come from a separate eBPF daemon that no release
+since 0.3.4 contains (see [the eBPF guide](ebpf.md)).
 
 ## Compatibility
 
-- **Linux**: full support, including eBPF kernel telemetry
+- **Linux**: full support (eBPF kernel telemetry only with a daemon you build yourself)
 - **Windows**: supported; eBPF data stream is not available on Windows
-- **Kibana**: `^8.13` or `^9.0`
-- **Elasticsearch**: `8.10+` (TSDS index templates)
+- **Elasticsearch**: 9.4.3 or newer
+- **Kibana**: the same version as Elasticsearch
 - **Subscription**: Basic
 
 ## Requirements
@@ -23,8 +24,8 @@ it does, not just that it stuttered.
 - The RigSignal agent binary must be installed and running on the gaming machine.
 - Elastic Agent must be deployed on the same machine, or have network access to the
   configured log path.
-- **eBPF metrics** (Linux only): kernel 5.8 or later with BTF enabled, and the agent
-  process must have `CAP_BPF` and `CAP_PERFMON` capabilities.
+- **eBPF metrics** (Linux only, from a daemon you build yourself): kernel 5.8 or later with
+  BTF enabled, and the daemon must have `CAP_BPF` and `CAP_PERFMON` capabilities.
 - **Frame timing**: MangoHud must be installed and configured with `output_folder` set
   (Linux), or PresentMon must be available (Windows).
 
@@ -98,7 +99,7 @@ setups where agent output is redirected to a file and read by Elastic Agent.
 |---|---|---|
 | `audio` | metrics | Audio backend, configured scheduling latency, and sink details per session. |
 | `cpu` | metrics | Per-core and total CPU utilisation, clock speeds, temperature, and power draw. |
-| `ebpf` | metrics | Kernel-level scheduler latency, block I/O tracing, GPU fence and submit latency, and memory pressure via eBPF probes. Linux only. |
+| `ebpf` | metrics | Kernel-level scheduler latency, block I/O tracing, GPU fence latency and submit count, and memory pressure via eBPF probes. Linux only. |
 | `events` | logs | Discrete session events, including Steam Remote Play connection transitions. |
 | `frame` | metrics | Instantaneous and rolling FPS, frame time percentiles (1% and 0.1% lows), stutter counts, and CPU/GPU bottleneck classification. |
 | `gpu` | metrics | GPU core utilisation, clock speed, VRAM usage, temperature (edge and hotspot), power draw, fan speed, and voltage. |
@@ -128,13 +129,16 @@ setups where agent output is redirected to a file and read by Elastic Agent.
 
 **Frame timing data is missing**
 
-MangoHud is not installed or `output_folder` is not set in `MangoHud.conf`. All other
-metric streams work without MangoHud. See [getting-started.md](getting-started.md) for
-MangoHud configuration steps.
+MangoHud is not installed, its overlay is hidden, or its log folder or settings are missing: see
+[steam-setup.md](steam-setup.md). All other
+metric streams work without MangoHud.
 
 **eBPF data is missing on Linux**
 
-Run `rigsignal-agent diagnose` to check kernel BTF availability and capability state.
+No release since 0.3.4 contains the daemon, so the stream stays empty unless you built and
+installed it yourself (see [the eBPF guide](ebpf.md)). If you did:
+
+Check for kernel BTF with `ls /sys/kernel/btf/vmlinux`.
 The eBPF daemon requires kernel 5.8 or later with BTF, and either `CAP_BPF`/`CAP_PERFMON`
 or execution as root via `sudo systemctl enable --now rigsignal-ebpf`.
 
@@ -161,12 +165,12 @@ update** for the agent itself.
 
 **eBPF on SteamOS:**
 
-eBPF probes are a special case. The eBPF daemon (`rigsignal-ebpf`) must run as a system
-service with root/`CAP_BPF`, which means it lives in `/usr/` and **gets wiped on every
-SteamOS update**. To restore eBPF after an update:
+eBPF probes are a special case. No release since 0.3.4 contains the eBPF daemon, and the AUR
+package does not build it (see [the eBPF guide](ebpf.md)). A daemon that you built and
+installed under `/usr/` yourself **gets wiped on every SteamOS update**. To restore it:
 
 ```bash
-yay -S rigsignal-git          # rebuilds and reinstalls from AUR
+# Build and install your own daemon again first, then:
 sudo systemctl enable --now rigsignal-ebpf
 ```
 

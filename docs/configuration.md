@@ -9,6 +9,11 @@ RigSignal is configured via a TOML file. The agent checks these locations in ord
 
 Run `rigsignal setup` to create the user config interactively, or create it manually.
 
+The agent reads the file once, at its start. After an edit of the file, restart the service:
+`systemctl --user restart rigsignal-agent` (on Windows, start the agent anew); `rigsignal run` does not do
+that for an always-on agent. After an update of RigSignal on Linux it does, as the next Steam game starts, unless a
+game is already on.
+
 ---
 
 ## `[elasticsearch]`
@@ -19,9 +24,9 @@ Run `rigsignal setup` to create the user config interactively, or create it manu
 | `api_key` | string | — | API key (recommended) |
 | `username` | string | — | Basic auth username |
 | `password` | string | — | Basic auth password |
-| `index_prefix` | string | `rigsignal` | Index name prefix |
-| `flush_interval_secs` | integer | `5` | How often to bulk-flush to ES |
-| `batch_size` | integer | `100` | Documents per bulk request |
+| `index_prefix` | string | `rigsignal` | Not read by the agent |
+| `flush_interval_secs` | integer | `5` | Not read by the agent: it sends once a second |
+| `batch_size` | integer | `100` | Not read by the agent: a request holds the readings of one second |
 
 `ES_API_KEY` and `ES_URL` environment variables override the TOML values at load time — useful for keyless config files on shared machines.
 
@@ -31,15 +36,25 @@ Run `rigsignal setup` to create the user config interactively, or create it manu
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `interval_ms` | integer | `1000` | Collection interval in milliseconds |
+| `interval_ms` | integer | `1000` | Not read by the agent: it reads once a second |
 | `cpu` | bool | `true` | CPU utilisation, clocks, temperature, power |
 | `memory` | bool | `true` | RAM, swap, game RSS |
 | `gpu` | bool | `true` | GPU utilisation, clocks, VRAM, temperature, power |
 | `storage` | bool | `true` | Disk I/O throughput |
 | `network` | bool | `true` | Network throughput |
-| `ebpf` | bool | `false` | eBPF deep telemetry (Linux, kernel 5.8+, CAP\_BPF) |
-| `frame_timing` | bool | `true` | FPS and frame time via MangoHud (Linux) / PresentMon (Windows) |
-| `game_detection` | bool | `true` | Auto-detect running games |
+| `ebpf` | bool | `false` | Not read by the agent. The eBPF daemon is a service of its own, `rigsignal-ebpf` (Linux, kernel 5.8+, CAP\_BPF) |
+| `frame_timing` | bool | `true` | FPS and frame time via MangoHud (Linux) / PresentMon (Windows). With `false`, `rigsignal run` still loads MangoHud, which may go on writing its logs |
+| `game_detection` | bool | `true` | Not read by the agent: it always looks for running games |
+
+`cpu`, `memory`, `gpu`, `storage`, `network` and `frame_timing` are obeyed, on Linux and on Windows:
+a stream set to `false` is neither read nor sent. The agent names it once at its start, and
+`rigsignal status` names it too: "Switched off in the config file: network (counts from the agent's
+next start)". Through agent 0.4.0 these switches did nothing.
+
+What a switched-off stream takes along: the summary of a session has no peak temperature or power of
+that part, no frame figures without `frame_timing`, and no `bottleneck_dominant` without both `cpu`
+and `gpu`. What stays: the hardware list, power, sound and Remote Play records, which have no switch,
+and the eBPF daemon.
 
 ---
 
@@ -51,7 +66,13 @@ Run `rigsignal setup` to create the user config interactively, or create it manu
 | `share_ebpf` | bool | `false` | Include eBPF data in public sharing |
 | `share_network` | bool | `false` | Include network metrics in public sharing |
 
-Data never leaves your machine unless `opt_in_public = true`.
+These three do nothing yet: there is no public sharing. The readings go to the Elasticsearch server
+that you set as `endpoint`, and nowhere else.
+
+With `[output] mode = "spool"` the agent only writes them to files on your PC, by default in
+`~/.local/state/rigsignal/spool`. An Elastic Agent that you set up for that folder has to send them,
+to the server it is set to. Only the start and end of Steam Remote Play connections still go straight
+to `endpoint`.
 
 ---
 
@@ -138,7 +159,6 @@ endpoint = "https://my-deployment.es.us-central1.gcp.elastic.cloud"
 api_key = "base64-encoded-api-key"
 
 [collection]
-interval_ms = 1000
 network = true
 ebpf = false
 
@@ -160,7 +180,7 @@ notes = "Testing FSR 3 quality mode"
 
 - CPU: typically < 0.5% of one core
 - Memory: ~15–30 MB RSS
-- Disk I/O: reads `/proc` and sysfs only (no writes except ES bulk API)
-- Network: small bulk requests every 5 seconds (configurable via `flush_interval_secs`)
+- Disk I/O: reads `/proc`, sysfs and the logs of MangoHud and Steam; writes a few small state files, and the files of spool mode if `[output] mode = "spool"`
+- Network: one small bulk request a second
 
-Increase `interval_ms` (e.g. `2000`) or disable unused collectors to further reduce overhead.
+Switch off the streams you don't need to reduce this further.
