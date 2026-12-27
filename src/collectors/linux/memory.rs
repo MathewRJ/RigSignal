@@ -1,4 +1,5 @@
-/// Memory collector — mirrors collector/rigsignal/collectors/memory.py exactly.
+/// Memory collector — mirrors collector/rigsignal/collectors/memory.py, except that
+/// the page faults are not swapped.
 ///
 /// Reads /proc/meminfo (system memory) and optionally /proc/<pid>/status and
 /// /proc/<pid>/stat for game-process memory and page fault metrics.
@@ -11,8 +12,8 @@
 ///   swap_used_mb      u64  — SwapTotal - SwapFree in MB
 ///   game_rss_mb       u64  — VmRSS from /proc/<pid>/status in MB (when game running)
 ///   virtual_mb        u64  — VmSize from /proc/<pid>/status in MB (when game running)
-///   page_faults_major u64  — field 9 from /proc/<pid>/stat (matches Python assignment)
-///   page_faults_minor u64  — field 11 from /proc/<pid>/stat (matches Python assignment)
+///   page_faults_major u64  — majflt from /proc/<pid>/stat, since the process began
+///   page_faults_minor u64  — minflt from /proc/<pid>/stat, since the process began
 use crate::collectors::Collector;
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -63,20 +64,18 @@ fn game_virtual_mb(pid: u32) -> Option<u64> {
 
 // ── /proc/<pid>/stat ─────────────────────────────────────────────────────────
 
-/// Returns (field_9, field_11) from /proc/<pid>/stat, matching Python:
-///   parts[9] → assigned to page_faults_major in collect()
-///   parts[11] → assigned to page_faults_minor in collect()
-/// Note: field 9 is minflt and field 11 is majflt in the kernel format, but
-/// the Python code assigns them in this order — we replicate that exactly.
+/// Returns the (major, minor) page faults from /proc/<pid>/stat.
 fn page_faults(pid: u32) -> Option<(u64, u64)> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let parts: Vec<&str> = text.split_ascii_whitespace().collect();
-    if parts.len() < 12 {
-        return None;
-    }
-    let f9: u64 = parts[9].parse().ok()?;
-    let f11: u64 = parts[11].parse().ok()?;
-    Some((f9, f11))
+    parse_page_faults(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn parse_page_faults(text: &str) -> Option<(u64, u64)> {
+    // The process name stands in brackets and may hold spaces and brackets.
+    let (_, after_name) = text.rsplit_once(')')?;
+    let mut fields = after_name.split_ascii_whitespace().skip(7);
+    let minor = fields.next()?.parse().ok()?;
+    let major = fields.nth(1)?.parse().ok()?;
+    Some((major, minor))
 }
 
 // ── Collector ────────────────────────────────────────────────────────────────
@@ -137,9 +136,9 @@ impl Collector for MemoryCollector {
             if let Some(virt) = game_virtual_mb(pid) {
                 obj.insert("virtual_mb".to_string(), Value::from(virt));
             }
-            if let Some((f9, f11)) = page_faults(pid) {
-                obj.insert("page_faults_major".to_string(), Value::from(f9));
-                obj.insert("page_faults_minor".to_string(), Value::from(f11));
+            if let Some((major, minor)) = page_faults(pid) {
+                obj.insert("page_faults_major".to_string(), Value::from(major));
+                obj.insert("page_faults_minor".to_string(), Value::from(minor));
             }
         }
 
@@ -171,5 +170,38 @@ mod tests {
 
         assert!(total_mb > 0);
         assert_eq!(total_mb, expected_total_mb);
+    }
+
+    #[test]
+    fn page_faults_are_major_then_minor_whatever_the_process_is_called() {
+        for name in ["game", "Hollow Knight.e", "a) R 5 (b", ""] {
+            let stat = format!("7 ({name}) R 1 7 7 0 -1 4194304 1349 20 3 40 5 6 0 0 20 0\n");
+            assert_eq!(parse_page_faults(&stat), Some((3, 1349)), "{name:?}");
+        }
+        assert_eq!(
+            parse_page_faults("7 (game) R 1 7 7 0 -1 4194304 1349"),
+            None
+        );
+        assert_eq!(parse_page_faults(""), None);
+    }
+
+    #[test]
+    fn collect_reports_the_page_faults_the_kernel_counts() {
+        let counted = || {
+            let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+            (usage.ru_majflt as u64, usage.ru_minflt as u64)
+        };
+        let before = counted();
+        let doc = MemoryCollector::new(Some(std::process::id()))
+            .collect()
+            .unwrap()
+            .unwrap();
+        let after = counted();
+        let memory = &doc["rigsignal"]["memory"];
+        let major = memory["page_faults_major"].as_u64().unwrap();
+        let minor = memory["page_faults_minor"].as_u64().unwrap();
+        assert!((before.0..=after.0).contains(&major), "major {major}");
+        assert!((before.1..=after.1).contains(&minor), "minor {minor}");
     }
 }

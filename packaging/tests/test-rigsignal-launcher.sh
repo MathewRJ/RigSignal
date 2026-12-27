@@ -797,3 +797,225 @@ expect_start nonrestarts ok    "NRestarts property absent — must degrade, neve
 expect_start latestart   ok    "slow start still tolerated: inactive until t=9"
 
 echo "rigsignal launcher start honesty guard: PASS (7 scenarios)"
+
+# ── `rigsignal run` must keep the player's own words for MangoHud ─────────────
+#
+# The stand-in game below does what MangoHud 0.8.1 to 0.8.4 do with their settings
+# (read in its source code, not tried with a real one): they read the settings file
+# only when MANGOHUD_CONFIG is unset or holds the word read_cfg, the last word on a
+# setting wins, the log goes to output_folder, and with the overlay hidden by
+# no_display the log never starts.
+
+run_tmp="$test_tmp/run"
+mkdir -p "$run_tmp/bin"
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$run_tmp/bin/rigsignal-agent"
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$run_tmp/bin/journalctl"
+cat > "$run_tmp/bin/systemctl" <<'SH'
+#!/bin/sh
+# Notes each call. The unit is active and enabled only if the round says so.
+printf ' %s \n' "$*" >> "$HOME/systemctl-calls"
+case " $* " in
+    *' is-active '*)  [ "${UNIT_ACTIVE-}" = 1 ] ;;
+    *' is-enabled '*) [ "${UNIT_ENABLED-}" = 1 ] ;;
+    *' MainPID '*)    printf '%s\n' "${UNIT_PID-0}" ;;
+    *' restart '*)
+        [ "${UNIT_RESTART-}" != refused ] || exit 1
+        # As systemd does: only with --no-block nobody waits for the old agent's end.
+        case " $* " in *' --no-block '*) exit 0 ;; esac
+        sleep 6
+        printf ' waited \n' >> "$HOME/systemctl-calls" ;;
+esac
+SH
+cat > "$run_tmp/bin/game" <<'SH'
+#!/bin/sh
+printf ' game \n' >> "$HOME/systemctl-calls"
+printf 'MANGOHUD=%s\n' "${MANGOHUD-unset}"
+printf 'MANGOHUD_CONFIG=%s\n' "${MANGOHUD_CONFIG-unset}"
+[ "${MANGOHUD-}" = 1 ] || exit 0
+case ",${MANGOHUD_CONFIG-read_cfg}," in
+    *,read_cfg,*) settings="$(cat "$HOME/.config/MangoHud/MangoHud.conf")" ;;
+    *) settings='' ;;
+esac
+settings="$(printf '%s\n%s\n' "$settings" "${MANGOHUD_CONFIG-}" | tr ',' '\n')"
+setting() { printf '%s\n' "$settings" | sed -n "s/ *#.*//; s/^$1 *= *//p" | tail -n 1; }
+printf 'capped at %s\n' "$(setting fps_limit)"
+if [ "$(setting autostart_log)" = 1 ] && [ "$(setting no_display)" != 1 ]; then
+    { echo 'fps,frametime' > "$(setting output_folder)/game.csv"; } 2>/dev/null \
+        || echo 'Failed to write log file'
+fi
+SH
+chmod +x "$run_tmp/bin/rigsignal-agent" "$run_tmp/bin/systemctl" "$run_tmp/bin/journalctl" \
+    "$run_tmp/bin/game"
+
+run_failures=0
+run_fail() {
+    echo "run/$1" >&2
+    run_failures=$((run_failures + 1))
+}
+
+# $1 = name; sets player_home and log_dir. The settings are the two lines that the
+# installer writes, and the folder is there.
+new_player() {
+    player_home="$run_tmp/$1"
+    log_dir="$player_home/.local/share/MangoHud"
+    mkdir -p "$player_home/.config/MangoHud" "$log_dir"
+    printf '%s\n' "output_folder=$log_dir" 'autostart_log=1' \
+        > "$player_home/.config/MangoHud/MangoHud.conf"
+}
+
+run_game() {     # $@ = the player's environment; prints what the game printed
+    env -i HOME="$player_home" XDG_RUNTIME_DIR="$player_home/runtime" \
+        PATH="$run_tmp/bin:/usr/bin:/bin" "$@" "$launcher" run "$run_tmp/bin/game" 2>&1
+}
+
+# With the overlay shown the settings file is read and there is a log. So the
+# stand-in can log, and the missing log below means something.
+new_player overlay-shown
+run_out="$(run_game RIGSIGNAL_MANGOHUD=display)"
+[ -f "$log_dir/game.csv" ] || run_fail "overlay-shown: no frame log: $run_out"
+run_out="$(run_game RIGSIGNAL_MANGOHUD=display MANGOHUD_CONFIG=fps_limit=60)"
+case "$run_out" in
+    *'MANGOHUD_CONFIG=fps_limit=60'*'capped at 60'*) ;;
+    *) run_fail "overlay-shown: the player's MANGOHUD_CONFIG is gone: $run_out" ;;
+esac
+
+# A KNOWN GAP, not a wish: the plain launch option hides the overlay, and no frame
+# log comes, not even when the settings file is read. Change this test when that is
+# fixed.
+new_player plain
+for own in '' read_cfg; do
+    run_out="$(run_game ${own:+"MANGOHUD_CONFIG=$own"})"
+    case "$run_out" in
+        *no_display=1*) ;;
+        *) run_fail "plain: the overlay is no longer hidden: $run_out" ;;
+    esac
+    [ ! -e "$log_dir/game.csv" ] || run_fail "plain: there is a frame log now: $run_out"
+done
+
+# What the player set stays, after the launcher's own word, so that it wins.
+new_player own-words
+run_out="$(run_game MANGOHUD_CONFIG=fps_limit=60,position=top-right)"
+case "$run_out" in
+    *'MANGOHUD_CONFIG=no_display=1,fps_limit=60,position=top-right'*'capped at 60'*) ;;
+    *) run_fail "own-words: the player's MANGOHUD_CONFIG is gone: $run_out" ;;
+esac
+run_out="$(run_game MANGOHUD_CONFIG=read_cfg,no_display=0)"
+[ -f "$log_dir/game.csv" ] || run_fail "own-words: the player's words don't win: $run_out"
+
+# Opted out, nothing is set.
+new_player opted-out
+run_out="$(run_game RIGSIGNAL_MANGOHUD=0)"
+case "$run_out" in
+    *MANGOHUD=unset*MANGOHUD_CONFIG=unset*) ;;
+    *) run_fail "opted-out: MangoHud was switched on: $run_out" ;;
+esac
+
+[ "$run_failures" -eq 0 ] || { echo "rigsignal run: $run_failures checks failed" >&2; exit 1; }
+echo "rigsignal launcher MangoHud settings guard: PASS (4 scenarios)"
+
+# ── `rigsignal run` must leave the always-on agent on after a Steam game ──────
+#
+# Always on means active AND enabled before the game. Active alone can be an agent
+# left over from a game whose watcher was killed. A Steam game has a SteamAppId that
+# is a number and not 0; without one the agent may not see the game end, and only its
+# own end writes the summary. $(...) returns only when the watcher, which holds the
+# pipe, has ended too: every call is noted by then.
+
+# active, enabled, SteamAppId, stops
+for round in '1 1 1091500 0' '1 1 0 1' '1 1 empty 1' '1 1 unset 1' '1 1 12ab 1' \
+    '1 0 unset 1' '0 1 unset 1' '0 0 unset 1' '1 0 1091500 1' '0 1 1091500 1'; do
+    # shellcheck disable=SC2086  # four words on purpose
+    set -- $round
+    case "$3" in
+        unset) app_id='' ;;
+        empty) app_id='SteamAppId=' ;;
+        *)     app_id="SteamAppId=$3" ;;
+    esac
+    new_player "always-on-$1$2-$3"
+    run_out="$(run_game "UNIT_ACTIVE=$1" "UNIT_ENABLED=$2" ${app_id:+"$app_id"})"
+    stops="$(grep -c ' stop ' "$player_home/systemctl-calls" || true)"
+    case "$run_out" in
+        *MANGOHUD=1*) ;;
+        *) run_fail "always-on: the game did not run: $run_out" ;;
+    esac
+    [ "$stops" -eq "$4" ] ||
+        run_fail "always-on: active $1, enabled $2, app id $3: stopped $stops times, expected $4"
+done
+
+# ── An always-on agent whose program file was replaced is restarted ───────────
+#
+# An update puts a new file in the place of the old one; the agent that runs goes on
+# with the old one, and /proc calls it deleted. The stand-in agent is a copy of
+# `sleep`. Each round works with a copy of the launcher that looks for the agent's
+# session file, which is there while a game runs, in the player's folder. The restart
+# is asked for before the game, and the game doesn't wait for it.
+
+# name, active, enabled, what happens, in order
+for round in 'same 1 1 game' 'replaced 1 1 --user restart --no-block game' \
+    'refused 1 1 --user restart --no-block game' \
+    'playing 1 1 game' 'gone 1 1 game' 'no-pid 1 1 game' \
+    'left-over 1 0 --user start game --user stop'; do
+    # shellcheck disable=SC2086  # words on purpose
+    set -- $round
+    name="$1" active="$2" enabled="$3"
+    shift 3
+    new_player "update-$name"
+    mkdir "$player_home/program" "$player_home/rigsignal"
+    program="$player_home/program/sleep"
+    cp "$(command -v sleep)" "$program"
+    "$program" 60 &
+    agent_pid=$!
+    for _ in $(seq 50); do
+        case "$(readlink "/proc/$agent_pid/exe")" in */program/sleep) break ;; esac
+        sleep 0.1
+    done
+    if [ "$name" != same ]; then
+        cp "$program" "$program.new"
+        mv -f "$program.new" "$program"
+    fi
+    unit_pid="$agent_pid"
+    case "$name" in
+        gone)    mv "$program" "$program.away" ;;
+        no-pid)  unit_pid=0 ;;
+        playing) echo '{}' > "$player_home/rigsignal/session.json" ;;
+    esac
+    sed "s|/tmp/rigsignal/|$player_home/rigsignal/|" "$launcher" > "$player_home/launcher"
+    chmod +x "$player_home/launcher"
+    began="$(date +%s)"
+    run_out="$(launcher="$player_home/launcher" run_game "UNIT_ACTIVE=$active" \
+        "UNIT_ENABLED=$enabled" "UNIT_PID=$unit_pid" "UNIT_RESTART=$name" \
+        SteamAppId=1091500)" || true
+    took=$(($(date +%s) - began))
+    kill "$agent_pid" 2>/dev/null || true
+    wait "$agent_pid" 2>/dev/null || true
+    happened="$(sed -nE 's/^ (--user )?(start|restart --no-block|restart|stop|waited|game) .*/\1\2/p' \
+        "$player_home/systemctl-calls" | tr '\n' ' ')"
+    [ "$happened" = "$* " ] || run_fail "update-$name: told '$happened', expected '$* ': $run_out"
+    [ "$took" -lt 5 ] || run_fail "update-$name: the game had to wait: $took seconds in all"
+done
+
+# ── `rigsignal status` must name the streams that the config file switches off ──
+
+new_player switches
+mkdir -p "$player_home/.config/rigsignal"
+told_off() {     # stdin = the config file; prints the line about switches, if any
+    cat > "$player_home/.config/rigsignal/rigsignal.toml"
+    env -i HOME="$player_home" PATH="$run_tmp/bin:/usr/bin:/bin" "$launcher" status 2>&1 |
+        sed -n 's/^  Switched off in the config file: //p'
+}
+# The line reads the file, and an agent that runs may have read an older one.
+counts="(counts from the agent's next start)"
+expect_off() {   # $1 = expected, $2 = told, $3 = description
+    [ "$2" = "$1" ] || run_fail "switches: $3: told '$2', expected '$1'"
+}
+told="$(printf '%s\n' '[elasticsearch]' 'endpoint = "https://es.example"' '[collection]' \
+    'network = false       # Enable for multiplayer latency tracking' | told_off)"
+expect_off "network $counts" "$told" "the file of make install up to 0.4.0"
+told="$(printf '%s\n' '[collection]' 'cpu=false' 'gpu = true' 'frame_timing = false' | told_off)"
+expect_off "cpu, frame_timing $counts" "$told" "two switches"
+# What setup writes, and names that belong to another part of the file.
+told="$(printf '%s\n' '[collection]' 'ebpf = false' 'game_detection = false' '# network = false' \
+    '[privacy]' 'network = false' | told_off)"
+expect_off '' "$told" "no stream is off"
+[ "$run_failures" -eq 0 ] || { echo "rigsignal run and status: $run_failures checks failed" >&2; exit 1; }
+echo "rigsignal launcher always-on and switches guard: PASS (20 scenarios)"

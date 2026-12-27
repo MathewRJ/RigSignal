@@ -10,6 +10,12 @@ pub trait Collector: Send + 'static {
     fn collect(&mut self) -> Result<Option<Value>>;
 
     fn set_game_pid(&mut self, _pid: Option<u32>) {}
+
+    /// The seconds that the frame reading just collected stands for, and the
+    /// frames in them. None for a reading of the tick's own second.
+    fn covered_s(&mut self) -> Option<(f64, f64)> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]

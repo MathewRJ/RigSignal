@@ -28,6 +28,7 @@ const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(1);
 const WRITER_RENDEZVOUS_WAIT: Duration = Duration::from_millis(25);
 const WOULD_BLOCK_WAIT: Duration = Duration::from_millis(25);
 const NO_CANDIDATE_WAIT: Duration = Duration::from_secs(1);
+const OTHER_PICTURE_AFTER: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct StatsPipeCandidate {
@@ -271,9 +272,15 @@ struct ReaderHandle {
 /// synchronous fallback when no Gamescope candidate exists.
 pub struct FrameCollector {
     mango: MangoHudCollector,
+    /// Gamescope was read since MangoHud's logs were last looked at.
+    mango_rested: bool,
     runtime_dir: PathBuf,
     app_id: Arc<RwLock<Option<String>>>,
     samples: Arc<Mutex<Vec<f64>>>,
+    /// Seconds the buffered samples stand for, and the frames in them. Locked
+    /// only while `samples` is, so that it always belongs to them.
+    samples_sum: Arc<Mutex<(f64, f64)>>,
+    covered_s: Option<(f64, f64)>,
     gamescope_attached: Arc<AtomicBool>,
     reader: Option<ReaderHandle>,
     game_active: bool,
@@ -292,12 +299,15 @@ impl FrameCollector {
         collector
     }
 
-    fn with_runtime_dir(game_pid: Option<u32>, runtime_dir: PathBuf) -> Self {
+    pub(crate) fn with_runtime_dir(game_pid: Option<u32>, runtime_dir: PathBuf) -> Self {
         Self {
             mango: MangoHudCollector::new(game_pid),
+            mango_rested: false,
             runtime_dir,
             app_id: Arc::new(RwLock::new(None)),
             samples: Arc::new(Mutex::new(Vec::new())),
+            samples_sum: Arc::new(Mutex::new((0.0, 0.0))),
+            covered_s: None,
             gamescope_attached: Arc::new(AtomicBool::new(false)),
             reader: None,
             game_active: false,
@@ -335,7 +345,11 @@ impl FrameCollector {
         }
         self.last_resolve = Some(now);
         self.gamescope_candidate_present = !stats_pipe_candidates(&self.runtime_dir).is_empty();
-        if self.gamescope_candidate_present && self.reader.is_none() {
+        if let Some(reader) = &self.reader {
+            if reader.stop.load(Ordering::Relaxed) {
+                self.last_resolve = None; // the last game's, still ending: look again at once
+            }
+        } else if self.gamescope_candidate_present {
             self.start_reader();
         }
     }
@@ -345,6 +359,7 @@ impl FrameCollector {
         let reader_stop = Arc::clone(&stop);
         let runtime_dir = self.runtime_dir.clone();
         let samples = Arc::clone(&self.samples);
+        let samples_sum = Arc::clone(&self.samples_sum);
         let app_id = Arc::clone(&self.app_id);
         let attached = Arc::clone(&self.gamescope_attached);
         #[cfg(test)]
@@ -358,6 +373,7 @@ impl FrameCollector {
                 read_gamescope_loop(
                     runtime_dir,
                     samples,
+                    samples_sum,
                     app_id,
                     attached,
                     reader_stop,
@@ -377,13 +393,15 @@ impl FrameCollector {
     }
 
     fn collect_gamescope(&mut self) -> Option<Value> {
-        let mut fps_values: Vec<f64> = {
+        let (mut fps_values, covered): (Vec<f64>, (f64, f64)) = {
             let mut buf = self.samples.lock().ok()?;
-            std::mem::take(&mut *buf)
+            let covered = std::mem::take(&mut *self.samples_sum.lock().ok()?);
+            (std::mem::take(&mut *buf), covered)
         };
         if fps_values.is_empty() {
             return None;
         }
+        self.covered_s = Some(covered);
 
         // Keep Gamescope's established statistics and focus matching semantics.
         let avg_fps =
@@ -407,15 +425,12 @@ impl FrameCollector {
             "low_01pct".to_string(),
             Value::from(percentile(&fps_values, 0.1) as i64),
         );
-        let stutter_count = if ft_values.is_empty() {
-            0
-        } else {
+        // No stutter count: a sample is an average over 300 frames.
+        if !ft_values.is_empty() {
             let avg_ft =
                 (ft_values.iter().sum::<f64>() / ft_values.len() as f64 * 1000.0).round() / 1000.0;
             fps_map.insert("frametime_ms".to_string(), Value::from(avg_ft));
-            ft_values.iter().filter(|&&ft| ft > 2.0 * avg_ft).count() as i64
-        };
-        fps_map.insert("stutter_count".to_string(), Value::from(stutter_count));
+        }
         Some(serde_json::json!({
             "rigsignal": {
                 "session": { "capture_source": "gamescope" },
@@ -459,14 +474,27 @@ impl Collector for FrameCollector {
                 *app_id = None;
             }
             self.stop_reader();
+            // What was read after the last tick is not the next game's.
+            if let (Ok(mut samples), Ok(mut sum)) = (self.samples.lock(), self.samples_sum.lock()) {
+                samples.clear();
+                *sum = (0.0, 0.0);
+            }
         }
+    }
+
+    fn covered_s(&mut self) -> Option<(f64, f64)> {
+        self.covered_s.take()
     }
 
     fn collect(&mut self) -> Result<Option<Value>> {
         self.maybe_resolve_source(false);
         if self.gamescope_candidate_present || self.gamescope_attached.load(Ordering::Relaxed) {
+            self.mango_rested = true;
             Ok(self.collect_gamescope())
         } else {
+            if std::mem::take(&mut self.mango_rested) {
+                self.mango.begin_here();
+            }
             self.mango.collect()
         }
     }
@@ -494,6 +522,7 @@ fn sleep_with_stop(stop: &AtomicBool, duration: Duration) -> bool {
 fn read_gamescope_loop(
     runtime_dir: PathBuf,
     samples: Arc<Mutex<Vec<f64>>>,
+    samples_sum: Arc<Mutex<(f64, f64)>>,
     app_id: Arc<RwLock<Option<String>>>,
     attached: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -505,6 +534,7 @@ fn read_gamescope_loop(
     let mut failed_candidates: HashSet<PathBuf> = HashSet::new();
     let mut backoff = REOPEN_BACKOFF_INITIAL;
     let mut last_attached_path: Option<PathBuf> = None;
+    let mut last_fps: Option<f64> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -543,7 +573,11 @@ fn read_gamescope_loop(
         };
 
         let mut reader = BufReader::new(file);
-        let mut pending_fps: Option<f64> = None;
+        let mut pending_fps: Option<(f64, Duration)> = None;
+        // A report stands for the time since the one before it, also if that
+        // one was for another focus or was dropped. The first one stands for
+        // the time since the pipe was opened.
+        let mut last_report = Instant::now();
         // Give a writer blocked in open(2) a chance to rendezvous with this
         // nonblocking reader before treating its first EOF as writer-less.
         if !sleep_with_stop(&stop, WRITER_RENDEZVOUS_WAIT) {
@@ -586,19 +620,35 @@ fn read_gamescope_loop(
                     }
                     last_attached_path = Some(candidate.path.clone());
                     backoff = REOPEN_BACKOFF_INITIAL;
+                    #[cfg(test)]
+                    if let Some(seconds) = line.strip_prefix("test_passed_s=") {
+                        last_report -= Duration::from_secs(seconds.trim().parse().unwrap());
+                    }
                     if let Some(value) = line.strip_prefix("fps=") {
-                        pending_fps = value.trim().parse().ok();
+                        let covered = last_report.elapsed();
+                        last_report += covered;
+                        pending_fps = value.trim().parse().ok().map(|fps| (fps, covered));
                     } else if let Some(focus) = line.strip_prefix("focus=") {
-                        if let Some(fps) = pending_fps.take() {
+                        if let Some((fps, covered)) = pending_fps.take() {
                             let focus = focus.trim();
                             let matches = app_id
                                 .read()
                                 .ok()
                                 .and_then(|current| current.as_deref().map(|id| id == focus))
                                 .unwrap_or(false);
-                            if matches && fps >= 1.0 {
-                                if let Ok(mut buffer) = samples.lock() {
-                                    buffer.push(fps);
+                            if matches {
+                                // A picture in front that draws too little for a
+                                // report leaves its time to the game's next one.
+                                let last = last_fps.replace(fps).unwrap_or(fps);
+                                let other = covered > OTHER_PICTURE_AFTER && fps < last / 5.0;
+                                if fps >= 1.0 && !other {
+                                    if let (Ok(mut buffer), Ok(mut sum)) =
+                                        (samples.lock(), samples_sum.lock())
+                                    {
+                                        buffer.push(fps);
+                                        sum.0 += covered.as_secs_f64();
+                                        sum.1 += fps * covered.as_secs_f64();
+                                    }
                                 }
                             }
                         }
@@ -917,6 +967,54 @@ mod tests {
     }
 
     #[test]
+    fn log_written_while_gamescope_was_read_is_not_one_reading_afterwards() {
+        let run_dir = temp_run_dir();
+        let dir = run_dir.join("gamescope.live");
+        create_dir(&dir).unwrap();
+        make_fifo(&dir.join("stats.pipe"));
+        let log_dir = temp_run_dir();
+        let mut collector = FrameCollector::with_runtime_dir(None, run_dir);
+        collector.mango = MangoHudCollector::at_agent_start(None, log_dir.clone());
+        activate(&mut collector, "42");
+        assert!(collector.collect().unwrap().is_none());
+        // The game logs as well, and nobody asks MangoHud's reader until it ends.
+        let mut log = File::create(log_dir.join("game.csv")).unwrap();
+        log.write_all(b"fps,frametime\n").unwrap();
+        log.write_all("60,16\n".repeat(600).as_bytes()).unwrap();
+        collector.set_game_pid(None);
+        assert!(collector.collect().unwrap().is_none());
+        log.write_all(b"50,20\n").unwrap();
+        let document = collector.collect().unwrap().unwrap();
+        assert_eq!(document["rigsignal"]["fps"]["frametime_sample_count"], 1);
+    }
+
+    #[test]
+    fn next_games_reader_starts_when_the_last_ones_has_ended() {
+        let run_dir = temp_run_dir();
+        let dir = run_dir.join("gamescope.live");
+        create_dir(&dir).unwrap();
+        make_fifo(&dir.join("stats.pipe"));
+        let mut collector = FrameCollector::with_runtime_dir(None, run_dir);
+        // The last game's reader. It ends only when the next game has come.
+        let (end, ended) = std::sync::mpsc::channel();
+        collector.reader = Some(ReaderHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            join: std::thread::spawn(move || ended.recv().unwrap()),
+        });
+        activate(&mut collector, "42");
+        collector.set_game_pid(None);
+        activate(&mut collector, "43");
+        end.send(()).unwrap();
+        let deadline = Instant::now() + RESOLVE_INTERVAL / 2;
+        let ending = |reader: &ReaderHandle| reader.stop.load(Ordering::Relaxed);
+        while collector.reader.as_ref().is_none_or(ending) {
+            assert!(Instant::now() < deadline, "nobody reads for the next game");
+            std::thread::sleep(Duration::from_millis(25));
+            collector.collect().unwrap();
+        }
+    }
+
+    #[test]
     fn t6_writerless_open_never_logs_attached() {
         let run_dir = temp_run_dir();
         let dir = run_dir.join("gamescope.decoy");
@@ -989,13 +1087,14 @@ mod tests {
     }
 
     #[test]
-    fn collect_emits_sample_derived_frametime_and_stutter_count() {
+    fn collect_emits_sample_derived_frametime_and_no_stutter_count() {
         let mut collector = FrameCollector::with_runtime_dir(None, temp_run_dir());
         *collector.samples.lock().unwrap() = vec![60.0, 60.0, 10.0];
         let document = collector.collect_gamescope().unwrap();
         let fps = &document["rigsignal"]["fps"];
         assert_eq!(fps["frametime_ms"].as_f64(), Some(44.444));
-        assert_eq!(fps["stutter_count"].as_i64(), Some(1));
+        // Each sample is an average over 300 frames: no stutter shows in it.
+        assert!(fps.get("stutter_count").is_none());
         assert_eq!(fps["current"].as_i64(), Some(10));
         assert_eq!(fps["avg_1s"].as_f64(), Some(43.3));
         assert_eq!(fps["low_1pct"].as_i64(), Some(10));
@@ -1009,6 +1108,17 @@ mod tests {
         let document = collector.collect_gamescope().unwrap();
         let fps = &document["rigsignal"]["fps"];
         assert_eq!(fps["frametime_ms"].as_f64(), Some(16.667));
-        assert_eq!(fps["stutter_count"].as_i64(), Some(0));
+        assert!(fps.get("stutter_count").is_none());
+    }
+
+    #[test]
+    fn report_left_over_from_one_game_is_not_the_next_games() {
+        let mut collector = FrameCollector::with_runtime_dir(None, temp_run_dir());
+        collector.set_game_pid(Some(std::process::id()));
+        // Read after the last tick of this game.
+        collector.samples.lock().unwrap().push(144.0);
+        collector.set_game_pid(None);
+        collector.set_game_pid(Some(std::process::id()));
+        assert!(collector.collect_gamescope().is_none());
     }
 }

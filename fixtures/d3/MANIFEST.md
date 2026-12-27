@@ -48,6 +48,7 @@ remain provenance of the original captures. Every normalized file was UTF-8 vali
 | `real/legacy/healthy-slot.json` | `SOURCE-ROOT/pci-slot-healthy.json` | `907ad755241a879951aae23a59d276ed4583ea98a4fda5a6fde4acf601bfca61` | `907ad755241a879951aae23a59d276ed4583ea98a4fda5a6fde4acf601bfca61` | copied; stable rename; UTF-8 verified; no content redaction required. |
 | `synthetic/absent-gpu-current-journal.log` | SYNTHETIC | `SYNTHETIC` | `4df608aa9718e30ce4221f64cfd17ae34842eb9a88cf197e5fc7c7a14241d763` | SYNTHETIC; recast inherited logical capture into short-iso-precise journal shape; sanitized placeholders. |
 | `synthetic/absent-gpu-pci-topology.txt` | SYNTHETIC | `SYNTHETIC` | `f972dbcec6a82d1270ad187e89512db95d78c790e74642405e40ccd55ca3a1d0` | SYNTHETIC; authored in normalized UTF-8 format. |
+| `synthetic/card-lost-prior-tail.log` | SYNTHETIC | `SYNTHETIC` | `b5e78aa851afeab0a6f3c2fa176e121b7dad3d3c73254bb0bec46822c81cd652` | Authored prior-boot access failure on the companion function and failed recovery on the graphics function. Filtering the access line exercises `gpu-recovery-failed-prior-boot`. |
 | `synthetic/clean-tail-prior-tail.log` | SYNTHETIC | `SYNTHETIC` | `576ae5af1ccd9519adc2839834e960656d673808dccc99706eed89f62fa59a5f` | SYNTHETIC; authored in normalized UTF-8 format. |
 | `synthetic/cross-slot-prior-tail.log` | SYNTHETIC | `SYNTHETIC` | `bfe2ed2066bc56f09b217c0a09de8389ac902a5a81ede667c61fda49183d61f0` | SYNTHETIC; authored in normalized UTF-8 format. |
 | `synthetic/different-device-at-bdf-pci-topology.txt` | SYNTHETIC | `SYNTHETIC` | `0d69e2d915a839b33a1f16e2e5a8193112e587162321243de4704d15fbd628f3` | SYNTHETIC; authored in normalized UTF-8 format. |
@@ -68,5 +69,5 @@ remain provenance of the original captures. Every normalized file was UTF-8 vali
 | `synthetic/truncated-tail-prior-tail.log` | SYNTHETIC | `SYNTHETIC` | `edfbc9867f4cce9a97d89553e233ecdd30139f643bf3b748850c26c69ec90109` | SYNTHETIC; authored in normalized UTF-8 format. |
 | `synthetic/unique-relocation-pci-topology.txt` | SYNTHETIC | `SYNTHETIC` | `5b6c4fdcbe699788d7c3bee19b1faf72f24a39ab5f1ae04603b31f80f890a298` | SYNTHETIC; authored in normalized UTF-8 format; path convention fix, 2026-07-21f rework. |
 | `synthetic/unpairable-boot-inventory.txt` | SYNTHETIC | `SYNTHETIC` | `dc61a0d2c5ced5d82cf8ab447755b830216b585bc90c52035160d4d120b034d1` | SYNTHETIC; deliberately unpairable boot-ID preflight input. |
-| `EXPECTED.md` | SYNTHETIC | `SYNTHETIC` | `e16eda03ac13b07ab6ff24815c91f88881e41115107e7b8f0a1619c15dd9ebed` | authored frozen oracle in normalized UTF-8 Markdown. |
+| `EXPECTED.md` | SYNTHETIC | `SYNTHETIC` | `cc1d379fb32e0745696825988a8ec2ec36bd668bb5832a4615d6fede688290a2` | authored frozen oracle in normalized UTF-8 Markdown. |
 | `MANIFEST.md` | SYNTHETIC | `SYNTHETIC` | self-referential; verified by repository content review | authored provenance index. A literal SHA-256 cannot include itself; all other rows are hash-verifiable. |

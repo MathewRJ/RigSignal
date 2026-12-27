@@ -267,6 +267,7 @@ mod tests {
             source: crate::session::TargetSource::Steam,
             display_name: name.to_string(),
             pid: 1,
+            library_pid: 1,
             all_pids: vec![1],
             steam_app_id: app_id,
             launcher: None,

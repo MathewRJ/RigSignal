@@ -21,6 +21,8 @@ flush_interval_secs = 5
 batch_size = 100
 
 [collection]
+# Not read today: ebpf, game_detection and interval_ms here; index_prefix,
+# flush_interval_secs and batch_size above
 # Collection interval in milliseconds (1000 = 1 sample/second)
 interval_ms = 1000
 
@@ -29,10 +31,10 @@ cpu = true
 memory = true
 gpu = true
 storage = true
-network = false       # Enable for multiplayer latency tracking
-ebpf = false          # Enable for deep kernel telemetry (Linux, needs privileges)
+network = true        # false: no network figures
+ebpf = false          # Not read: the eBPF daemon is a service of its own, rigsignal-ebpf
 frame_timing = true   # Enable for FPS/frame time collection
-game_detection = true # Auto-detect running games
+game_detection = true # Not read: the agent always looks for running games
 
 [privacy]
 # Share anonymous metrics with the community

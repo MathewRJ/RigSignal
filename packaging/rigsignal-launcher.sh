@@ -1963,8 +1963,36 @@ cmd_status() {
         printf "  Delivery:   %s\n" "$last_delivery"
     fi
 
+    _cfg="$CONFIG_FILE"
+    [ -f "$_cfg" ] || _cfg=/etc/rigsignal/rigsignal.toml # as the agent does
+    _off=""
+    for _stream in cpu memory gpu storage network frame_timing; do
+        [ "$(toml_get_section collection "$_stream" "$_cfg")" != false ] || _off="${_off:+$_off, }$_stream"
+    done
+    [ -z "$_off" ] || printf "  Switched off in the config file: %s (counts from the agent's next start)\n" "$_off"
+
     printf "\n  Logs:   journalctl --user -u %s -f\n" "$AGENT_UNIT"
     printf "  Config: %s\n\n" "$CONFIG_FILE"
+}
+
+# An always-on agent goes on with its old program after an update. Ask for its restart
+# if its file was replaced, but not while a game runs: that would cut its session in
+# two. The game doesn't wait for it: the new agent finds a game that already runs.
+restart_replaced_agent() {
+    _pid="$(systemctl --user show -p MainPID --value "$AGENT_UNIT" 2>/dev/null)"
+    _exe="$(readlink "/proc/${_pid:-0}/exe" 2>/dev/null)"
+    case "$_exe" in
+        *' (deleted)') [ -x "${_exe% (deleted)}" ] || return 0 ;;
+        *) return 0 ;;
+    esac
+    # The agent keeps this file for as long as it sees a game.
+    if [ -e /tmp/rigsignal/session.json ]; then
+        _llog "cmd_run: $AGENT_UNIT was updated, but a game runs — not restarted"
+    elif systemctl --user restart --no-block "$AGENT_UNIT" >/dev/null 2>&1; then
+        _llog "cmd_run: $AGENT_UNIT was updated — restart asked for"
+    else
+        _llog "cmd_run: $AGENT_UNIT was updated, but its restart was refused"
+    fi
 }
 
 # ── Subcommand: run ────────────────────────────────────────────────────────────
@@ -2020,6 +2048,7 @@ cmd_run() {
     # layer — the host binary cannot inject across the container boundary.
     # autostart_log=1 is written to ~/.config/MangoHud/MangoHud.conf by the
     # installer so it applies unconditionally; no_display=1 hides the overlay.
+    # The player's own MANGOHUD_CONFIG comes after it, so that their words win.
     # Set RIGSIGNAL_MANGOHUD=0 to opt out entirely.
     # Set RIGSIGNAL_MANGOHUD=display to show the overlay.
     if [ "${RIGSIGNAL_MANGOHUD:-auto}" != "0" ] && [ -z "${MANGOHUD:-}" ]; then
@@ -2027,9 +2056,9 @@ cmd_run() {
         export MANGOHUD
         _llog "cmd_run: MANGOHUD=1 set (SLR bundled MangoHud, autostart_log via conf)"
         if [ "${RIGSIGNAL_MANGOHUD:-auto}" != "display" ]; then
-            MANGOHUD_CONFIG="no_display=1"
+            MANGOHUD_CONFIG="no_display=1${MANGOHUD_CONFIG:+,$MANGOHUD_CONFIG}"
             export MANGOHUD_CONFIG
-            _llog "cmd_run: MANGOHUD_CONFIG=no_display=1 (overlay hidden)"
+            _llog "cmd_run: MANGOHUD_CONFIG=$MANGOHUD_CONFIG (overlay hidden)"
         else
             _llog "cmd_run: RIGSIGNAL_MANGOHUD=display — overlay visible"
         fi
@@ -2046,7 +2075,18 @@ cmd_run() {
     _gp_pid=$$
     _llog "cmd_run: launcher PID=$_gp_pid (becomes game PID after exec)"
 
-    if systemctl --user start "$AGENT_UNIT" >/dev/null 2>&1; then
+    # Without a Steam app id (0 or none: not from Steam) the agent may not see the
+    # game end. Only its own end writes the summary then, so it is stopped.
+    case "${SteamAppId:-}" in
+        *[!0-9]*) _steam_game=0 ;;
+        *[1-9]*) _steam_game=1 ;;
+        *) _steam_game=0 ;;
+    esac
+    if [ "$_steam_game" = 1 ] && systemctl --user is-active --quiet "$AGENT_UNIT" 2>/dev/null \
+        && systemctl --user is-enabled --quiet "$AGENT_UNIT" 2>/dev/null; then
+        _llog "cmd_run: $AGENT_UNIT is always on — it stays on after the game"
+        restart_replaced_agent
+    elif systemctl --user start "$AGENT_UNIT" >/dev/null 2>&1; then
         _llog "cmd_run: systemctl --user start $AGENT_UNIT succeeded (service mode)"
         # Double-fork the watcher: the outer subshell exits immediately, making
         # the inner watcher a child of init (PID 1) rather than of the exec'd
@@ -2095,7 +2135,8 @@ Usage:
   rigsignal start              Start agent (+ eBPF if sudo available)
   rigsignal stop               Stop both services gracefully
   rigsignal status             Show service status and last session info
-  rigsignal run <cmd> [args]   Start services, run command, stop on exit
+  rigsignal run <cmd> [args]   Start the agent, run command, stop it on exit
+                              (an enabled agent stays on after a Steam game)
   rigsignal assets install [options]
                               Install a verified release asset bundle as user
 

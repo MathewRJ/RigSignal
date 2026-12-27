@@ -34,7 +34,7 @@ sudo dnf install ./rigsignal-*.rpm   # download from GitHub releases
 git clone https://github.com/MathewRJ/RigSignal.git
 cd RigSignal/src
 cargo build --release
-sudo cp target/release/rigsignal-agent /usr/local/bin/rigsignal-agent
+sudo cp ../target/release/rigsignal-agent /usr/local/bin/rigsignal-agent
 sudo install -Dm755 ../packaging/rigsignal-launcher.sh /usr/local/bin/rigsignal
 ```
 
@@ -88,6 +88,7 @@ rigsignal run %command%
 # User-level agent (no root)
 systemctl --user enable --now rigsignal-agent
 
+# Only for an eBPF daemon that you built and installed yourself (see ebpf.md):
 # System-level eBPF daemon (requires sudo, for kernel-level tracing)
 sudo systemctl enable --now rigsignal-ebpf
 ```
@@ -120,18 +121,7 @@ Once the agent is running and a game is detected:
 
 Frame data (`rigsignal.frame`) requires MangoHud. All other 7 metric streams work without it.
 
-```bash
-# Enable MangoHud logging globally
-cat >> ~/.config/MangoHud/MangoHud.conf << 'EOF'
-log_duration=0
-output_folder=/tmp/MangoHud
-EOF
-```
-
-Or per-game in Steam launch options:
-```
-MANGOHUD=1 MANGOHUD_LOG=1 rigsignal run %command%
-```
+The launch line, the log folder and the two MangoHud settings stand in [steam-setup.md](steam-setup.md).
 
 On Steam Deck, MangoHud is included by default — enable the overlay in Quick Access.
 

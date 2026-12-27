@@ -218,6 +218,20 @@ impl Default for CollectionConfig {
     }
 }
 
+/// The streams that the config file switches off.
+pub fn switched_off(on: &CollectionConfig) -> Vec<&'static str> {
+    let streams = [
+        ("cpu", on.cpu),
+        ("memory", on.memory),
+        ("gpu", on.gpu),
+        ("storage", on.storage),
+        ("network", on.network),
+        ("frame_timing", on.frame_timing),
+    ];
+    let off = streams.into_iter().filter(|(_, on)| !on);
+    off.map(|(name, _)| name).collect()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PrivacyConfig {
     #[serde(default)]
@@ -477,6 +491,30 @@ mod tests {
         let cfg: Config =
             toml::from_str("[elasticsearch]\nendpoint = 'https://host/es/'\n").unwrap();
         assert_eq!(cfg.endpoint_for_display(), "<redacted>");
+    }
+
+    #[test]
+    fn streams_switched_off_are_told_by_the_name_of_their_switch() {
+        let told = |collection: &str| {
+            let text = format!("[elasticsearch]\nendpoint=''\n[collection]\n{collection}");
+            let cfg: Config = toml::from_str(&text).unwrap();
+            switched_off(&cfg.collection).join(", ")
+        };
+        assert_eq!(told(""), "");
+        // No streams. `rigsignal setup` writes the first line into every new file.
+        assert_eq!(told("ebpf = false\ngame_detection = false\n"), "");
+        assert_eq!(told("network = false\n"), "network");
+        let all = "cpu, memory, gpu, storage, network, frame_timing";
+        let file = format!("{} = false\n", all.replace(", ", " = false\n"));
+        assert_eq!(told(&file), all);
+    }
+
+    /// `make install` and `make install-user` copy this file.
+    #[test]
+    fn config_file_of_make_install_records_the_network() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../config/rigsignal.toml");
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(cfg.collection.network, "{path} switches it off");
     }
 
     #[derive(Clone)]

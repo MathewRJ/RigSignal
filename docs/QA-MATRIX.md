@@ -169,7 +169,7 @@ Docker: eBPF probe loading typically fails without `--privileged` — acceptable
 ### session
 | Field | Required | Notes |
 |---|---|---|
-| `rigsignal.session.id` | ✅ Required | UUID generated at startup |
+| `rigsignal.session.id` | ✅ Required | UUID, one for each game; the first game takes the one made at startup |
 | `rigsignal.session.agent_version` | ✅ Required | Semver string |
 | `host.name` | ✅ Required | Hostname |
 | `host.os.type` | ✅ Required | `linux` or `windows` |

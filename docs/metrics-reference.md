@@ -26,7 +26,7 @@ Every document includes these fields.
 | `data_stream.dataset` | keyword | e.g. `rigsignal.cpu` |
 | `data_stream.namespace` | keyword | `default` |
 | `host.name` | keyword | Hostname |
-| `rigsignal.session.id` | keyword | Session UUID (correlates all streams for one game session) |
+| `rigsignal.session.id` | keyword | Session UUID, the same in all streams for one game session. The time after a game keeps its id, and the first game takes over the id of the time before it. The records of both times have no `rigsignal.game.name`: filter on that field to see the game alone (eBPF records never have it). |
 | `rigsignal.session.agent_version` | keyword | Agent version string |
 | `rigsignal.game.name` | keyword | Game title. Present only once a game target has been detected (absent on the initial session-start document). |
 | `rigsignal.game.source` | keyword | `steam` \| `epic_games` \| `gog_galaxy` \| `lutris` \| `heroic` \| `bottles` \| `user_specified` \| `auto_detected` |
@@ -45,7 +45,7 @@ One document on game start, updated on game end. The primary correlation anchor.
 | Field | Type | Description |
 |-------|------|-------------|
 | `rigsignal.session.capture_source` | keyword | On the final summary, the sole source of its accumulated frame ticks: `mangohud`, `gamescope`, or `presentmon`. Omitted on agent-start and game-detected documents, which precede collection for those events. Also omitted when the summary has no frame ticks, mixed sources, or a frame tick with unknown provenance. |
-| `rigsignal.session.label` | keyword | Auto-generated label: `<slug>-YYYYMMDD-N`. Present only when a label has been assigned. |
+| `rigsignal.session.label` | keyword | Auto-generated label: `<slug>-YYYYMMDD-N` for a game, `idle-YYYYMMDD-HHMMSS` for the time without one. Present only when a label has been assigned. |
 | `rigsignal.session.label_source` | keyword | `auto` or `manual`. Always present. |
 | `rigsignal.session.sequence_number` | long | Per-game-per-day counter (auto labels only). Present only when assigned. |
 | `rigsignal.session.opt_in_public` | boolean | Whether anonymous data is shared publicly. Always present; currently hardcoded to `false` — opt-in public sharing is not yet implemented. |
@@ -76,7 +76,7 @@ Note: a `rigsignal.compatibility.vkd3d_proton_version` field does not currently
 exist in the agent — VKD3D-Proton version detection is not implemented. Do not
 rely on this field; it was previously documented in error.
 
-### Settings capture (Tier 1 — manual only)
+### Settings capture
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -87,14 +87,13 @@ rely on this field; it was previously documented in error.
 | `rigsignal.settings.features_active` | keyword[] | Active features, comma-separated on the CLI: `ray_tracing`, `path_tracing`, `direct_storage`, etc. |
 | `rigsignal.settings.render.resolution_output` | keyword | Output render resolution, e.g. `3440x1440` |
 | `rigsignal.settings.render.vsync` | keyword | `off` \| `on` \| `adaptive` \| `fast` |
-| `rigsignal.settings.source` | keyword | Always `manual` in the current build — Tier 2 (`dll_scan`) and Tier 3 (`profile`) automatic capture are not yet implemented, though those enum values are reserved. |
-| `rigsignal.settings.confidence` | keyword | Always `high` in the current build, for the same reason as `source` above. |
+| `rigsignal.settings.source` | keyword | `manual` (CLI flags or `[session.settings]` in the config file) \| `profile` (a game profile) \| `auto_detected` (upscaler and frame generation only, from the libraries a game has loaded; on Linux the agent mostly doesn't look into the game's own process yet). If several add to one record, the first of these is named. |
+| `rigsignal.settings.confidence` | keyword | `high` with `manual`, else `medium`. |
 | `rigsignal.settings.notes` | keyword | Free-text user notes |
 
-The entire `rigsignal.settings.*` overlay is present only when at least one
-Tier 1 CLI flag (`--preset`, `--upscaler`, `--frame-gen`, `--features`,
-`--resolution`, `--vsync`, or `--notes`) was passed at agent start; otherwise
-the key is absent from session documents entirely.
+`rigsignal.settings.*` is in a session document only if one of these three
+supplied something. The flags are `--preset`, `--upscaler`, `--frame-gen`,
+`--features`, `--resolution`, `--vsync` and `--notes`.
 
 Migration note: documents with a scalar `rigsignal.settings.frame_gen` predate
 RigSignal 0.2.3. From 0.2.3 onward, the field is an object with the technology at
@@ -110,19 +109,28 @@ in seconds.
 | Field | Type | Description |
 |-------|------|-------------|
 | `rigsignal.summary.ended` | boolean | `true` on session-end document. Always present on the summary doc. |
-| `rigsignal.summary.duration_s` | long | Total session duration in seconds. Always present. (Not `duration_secs` — corrected from a prior version of this doc.) |
-| `rigsignal.summary.fps_coverage_s` | long | Number of instrumented seconds (FPS samples) over the session; the coverage denominator for `total_frames`. Always present, including `0` when no FPS samples were captured. |
-| `rigsignal.summary.stutter_count` | long | Sum of the per-tick stutter counts. Always present. The definition of a MangoHud stutter changes with the agent version as described under the frame stream. |
+| `rigsignal.summary.duration_s` | long | Total session duration in seconds. Always present. On Linux the session of a Steam game lasts until no process with the game's app id is left, or until the agent tells another game (see below): a helper program left over after the game keeps it open, and a game that restarts itself, or is started again within one scan or beside such a helper, stays one session. It counts from the scan that finds the game; in a run of the agent without any game, from the agent's start. Through agent 0.4.0 it counted from the start of the agent or the end of the game before, so the idle time before a game was in it. (Not `duration_secs` — corrected from a prior version of this doc.) |
+| `rigsignal.summary.fps_coverage_s` | long | Seconds of the session that the frame readings stand for; the coverage denominator for `total_frames`. A MangoHud or PresentMon tick counts as one second, and a Gamescope report for the time since the report before it (see the frame stream). Always present: `0` when no FPS samples were captured, otherwise at least `1`. |
+| `rigsignal.summary.stutter_count` | long | Sum of the per-tick stutter counts. Absent when no tick supplied a count (always with Gamescope, and in a session without frame ticks), and when the frames came from both MangoHud and Gamescope. The definition of a MangoHud stutter changes with the agent version as described under the frame stream. |
 | `rigsignal.summary.frametime_over_cutoff_count` | long | Sum of the MangoHud ticks’ over-cutoff sample counts. Zero means at least one tick supplied a count and every supplied count was zero. Absent when the session supplied no counts. |
 | `rigsignal.summary.frametime_over_cutoff_max_ms` | double | Largest reported over-cutoff sample in milliseconds across all measured MangoHud ticks. Present only when a tick supplied a maximum. |
 | `rigsignal.summary.avg_fps` | float | Average FPS over session. Present only when `fps_coverage_s > 0`. (Not `fps_avg` — corrected from a prior version of this doc.) |
-| `rigsignal.summary.low_1pct_fps` | long | 1% low FPS over session. Present only when `fps_coverage_s > 0`. (Not `fps_1pct_low` — corrected from a prior version of this doc.) |
-| `rigsignal.summary.total_frames` | long | Frames counted by summing `avg_1s` FPS samples over instrumented one-second ticks only; not session duration × average FPS. Present only when `fps_coverage_s > 0`. |
+| `rigsignal.summary.low_1pct_fps` | long | 1% low FPS over session. With Gamescope it is the low of averages over 300 frames each, which hides single slow frames. Present only when `fps_coverage_s > 0`. (Not `fps_1pct_low` — corrected from a prior version of this doc.) |
+| `rigsignal.summary.total_frames` | long | Frames in the seconds that `fps_coverage_s` counts: the `avg_1s` of each MangoHud or PresentMon tick, and each Gamescope report’s FPS times its seconds; not session duration × average FPS. Present only when `fps_coverage_s > 0`. |
 | `rigsignal.summary.p99_frametime_ms` | float | 99th-percentile frametime in ms over the session. Present only when frametime samples were captured. |
 | `rigsignal.summary.peak_gpu_temp_c` | float | Peak GPU temperature observed during the session. Present only when GPU temperature data was available. |
 | `rigsignal.summary.peak_cpu_temp_c` | float | Peak CPU temperature observed during the session. Present only when CPU temperature data was available. |
 | `rigsignal.summary.peak_gpu_power_w` | float | Peak GPU power draw observed during the session. Present only when GPU power data was available. |
 | `rigsignal.summary.bottleneck_dominant` | keyword | `gpu` \| `cpu` \| `balanced`, the most common per-tick bottleneck classification (GPU util > 90% vs CPU util > 90%). Present only when at least one tick had both GPU and CPU utilisation data. |
+
+Of several Steam app ids that run at once, the agent on Linux tells one: that of
+the process with the lowest pid that is no known helper, else that of the lowest
+pid. Whatever runs from a path with `steam`, `proton`, `wine` or `reaper` in it, the
+games among them, counts as a helper here, as do shells and script interpreters called
+by their plain names. Agent 0.4.0 chose the same way. So it can happen that a game
+beside SteamVR, beside a second game or beside programs left over from another one is
+not recorded, or ends another game's session. Memory and page faults are read from the
+biggest program in the folder of the game that is told.
 
 Note: a session-level `rigsignal.summary.fps_01pct_low` (0.1% low) field does
 not currently exist — only the 1% low is aggregated into the summary. The
@@ -195,8 +203,8 @@ different OS memory APIs; they are not a 1:1 match. Both always include
 | `rigsignal.memory.shared_mb` | long | MB | `Shmem` from `/proc/meminfo`. Always present. |
 | `rigsignal.memory.swap_used_mb` | long | MB | `SwapTotal - SwapFree`. Always present. |
 | `rigsignal.memory.virtual_mb` | long | MB | Game process virtual memory size (`VmSize`). Present only while a game is being monitored. |
-| `rigsignal.memory.page_faults_major` | long | — | Field 9 of `/proc/<pid>/stat` for the game process. Present only while a game is being monitored. |
-| `rigsignal.memory.page_faults_minor` | long | — | Field 11 of `/proc/<pid>/stat` for the game process. Present only while a game is being monitored. |
+| `rigsignal.memory.page_faults_major` | long | — | Major page faults (read from disk) of the game process since it began: `majflt` in `/proc/<pid>/stat`. Through agent 0.4.0 this field held `minflt`. Present only while a game is being monitored. |
+| `rigsignal.memory.page_faults_minor` | long | — | Minor page faults of the game process since it began: `minflt` in `/proc/<pid>/stat`. Through agent 0.4.0 this field held `majflt`. Present only while a game is being monitored. |
 
 ### Windows-only fields (`GlobalMemoryStatusEx`)
 
@@ -225,7 +233,7 @@ Fields are under `rigsignal.fps.*` (not `rigsignal.frame.*`) to match the Linux 
 | `rigsignal.fps.low_01pct` | integer | fps | 0.1% low FPS. Always present. |
 | `rigsignal.fps.frametime_ms` | float | ms | Mean frame time. Present only when frametime data is available for the tick. **Gamescope path only:** this value is a sample-derived approximation computed as `1000 / fps` for each sample, not a per-frame measurement — it is coarser than the MangoHud and PresentMon paths, which read frametimes directly. |
 | `rigsignal.fps.frametime_variance` | float | ms² | Frame time variance. Present only on the MangoHud (Linux) and PresentMon (Windows) paths — **not emitted on the Gamescope stats-pipe path**, which does not compute variance. |
-| `rigsignal.fps.stutter_count` | integer | — | On MangoHud, count eligible timings strictly greater than twice the mean of all eligible timings in the tick, including long samples in both the mean and the comparison. Gamescope and PresentMon retain their twice-tick-mean definitions. Gamescope derives timing from sampled FPS. Zero is also emitted when timing is unavailable. |
+| `rigsignal.fps.stutter_count` | integer | — | On MangoHud, count eligible timings strictly greater than twice the mean of all eligible timings in the tick, including long samples in both the mean and the comparison. PresentMon retains its twice-tick-mean definition. On these two paths zero is also emitted when timing is unavailable. **Not emitted on the Gamescope path**, whose reports show no single frame. |
 | `rigsignal.fps.frametime_sample_count` | long | samples | Number of eligible MangoHud timing samples parsed this tick, including samples above the cutoff. Present when at least one qualifies. |
 | `rigsignal.fps.frametime_cutoff_ms` | double | ms | Cutoff applied to these samples (currently 200 ms). Present with the sample count. |
 | `rigsignal.fps.frametime_over_cutoff_count` | long | samples | Count of eligible samples strictly above the cutoff. Present with the sample count, including zero. |
@@ -236,6 +244,28 @@ positive frametime. The logger can sample periodically, so a recorded row may
 represent only part of the interval being observed. Missing rows, sub-1-FPS
 rows and ticks with no eligible timings provide no over-cutoff measurement.
 Gamescope and PresentMon omit these four sample and cutoff fields.
+
+Gamescope reports once per 300 frames (read in its source code): the average FPS
+since its last report, and the game in focus. A tick has a frame document only when
+such a report came in, about every 2.5 seconds at 120 FPS, and its `current`, `avg_1s`, `low_1pct`
+and `low_01pct` are that average. In the summary a report counts for the time
+since the report before it, whichever game had the focus then, and the first one
+for the time since the agent opened the pipe. A report below 1 FPS, as after a
+pause of more than five minutes, is dropped together with its time. So is one that
+stands for more than 20 seconds at less than a fifth of the FPS of the game's last
+report: another picture was in front, or the game paused. At most 300 frames of
+the game are lost with it. A short real scene below 15 FPS can be taken for that
+and is then missing from the average and the low. A shorter or livelier interruption
+counts as the game's time. The frames after the last report of a game are not
+counted. Through agent 0.4.0 a tick with reports counted as one second, and Gamescope
+sessions had a `stutter_count` of 0.
+
+The MangoHud reader begins where the logs stand when the agent starts, and again
+when Gamescope is no longer read. Older rows give no reading. A log made later is
+read from its first row, and a log left for a newer one is read on from where it
+was left. All rows that a tick finds make one reading, which counts as one second:
+also those of a log found late, and those of an old log that is copied or saved anew
+into the folder.
 
 The MangoHud reader waits for a newline across reads and flushes an unterminated
 tail once on a log switch or after 10 seconds without growth. A writer that
@@ -278,6 +308,11 @@ from `/proc/diskstats`.
 | `rigsignal.storage.io_wait_pct` | float | % | Percentage of the tick window the drive was busy, 1 dp, capped at 100. Always present. |
 | `rigsignal.storage.merged_reads` | long | ops/s | Merged read operations per second (truncated). Always present. |
 | `rigsignal.storage.merged_writes` | long | ops/s | Merged write operations per second (truncated). Always present. |
+
+These figures are for the partition that holds the Steam folder in your home
+directory. A game on an SD card or a second drive is not measured, nor is a Steam
+folder that is a link to another place. If that partition is encrypted or on LVM, or
+if there is no Steam folder, they are for the first drive that Linux lists.
 
 ### Windows (PDH `\PhysicalDisk(_Total)`, aggregate across all physical disks)
 
@@ -360,7 +395,7 @@ context only when a local game is active; otherwise those groups are omitted.
 |-------|------|-------------|
 | `rigsignal.power.ac_connected` | boolean | AC power connected. Present when the platform reports a definite state (absent on desktops with no battery on Windows if the state is unknown; Linux checks `/sys/class/power_supply/AC*` or `ADP*`). |
 | `rigsignal.power.battery_pct` | float | Battery charge percentage. Absent on desktops with no battery on either platform. |
-| `rigsignal.power.battery_rate_w` | float | Battery discharge rate in W, 2 dp. Linux only (reads `power_supply` current/voltage); not emitted on Windows (would require WMI `Win32_Battery` polling or `DeviceIoControl`, not yet implemented). |
+| `rigsignal.power.battery_rate_w` | float | Battery discharge rate in W, 2 dp. Absent while the battery's `status` says `Charging`; through agent 0.4.0 the charging power stood here then. Linux only (reads `power_supply` current/voltage); not emitted on Windows (would require WMI `Win32_Battery` polling or `DeviceIoControl`, not yet implemented). |
 | `rigsignal.power.tdp_current_w` | float | AMD GPU power cap in W, 1 dp (e.g. `330.0` on an RX 9070 XT). Linux/AMD only; not emitted on Windows. |
 | `rigsignal.power.profile` | keyword | ACPI `platform_profile` string, e.g. `balanced`. Linux only; not emitted on Windows. |
 
@@ -377,10 +412,13 @@ Correlated to session via `rigsignal.session.id`. Only one probe-specific
 payload group is populated per document (selected by the `rigsignal.ebpf.probe`
 discriminant); the rest are absent.
 
+No release since 0.3.4 contains the daemon: this stream and `ebpf_thread` are
+filled only if the eBPF daemon is installed (see [the eBPF guide](ebpf.md)).
+
 Key field groups: `rigsignal.ebpf.runqueue.*` (scheduler runqueue latency),
 `rigsignal.ebpf.migration.*` (CPU migrations), `rigsignal.ebpf.gpu_sched.*`,
 `rigsignal.ebpf.gpu_fence.*`, `rigsignal.ebpf.gpu_submit.*` (GPU
-scheduling/fence/submit latency — three separate groups, not one combined
+scheduling latency, fence latency and submit count — three separate groups, not one combined
 `gpu.*` group), `rigsignal.ebpf.futex.*`, `rigsignal.ebpf.irq.*`,
 `rigsignal.ebpf.bio.*` (block I/O), `rigsignal.ebpf.mem.*` (memory pressure),
 `rigsignal.ebpf.vfs.*`, and `rigsignal.ebpf.stutter.*` (cross-probe stutter
@@ -401,6 +439,8 @@ for this stream in the current repository.
 
 Per-thread scheduler metrics from the companion `rigsignal-ebpf` daemon.
 Each document represents one top-ranked game thread in a 1-second scheduler window.
+A thread that a running game starts can be missing for up to 30 seconds; for a native
+Steam game with the launch option it was 5 in agent 0.4.0.
 
 | Field | Type | Description |
 |-------|------|-------------|

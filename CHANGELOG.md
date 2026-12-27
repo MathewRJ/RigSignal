@@ -8,8 +8,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 #### Added
 
-- Record frame capture source on frame ticks and on session summaries with a single observed backend.
-- Map session FPS coverage as a long gauge in seconds in new backing indices.
+- Frame records say which program supplied the figures: MangoHud, Gamescope or
+  PresentMon (`rigsignal.session.capture_source`). The summary of a session says
+  it if there was only one.
+- The index templates know this field and `rigsignal.summary.fps_coverage_s`, the
+  seconds that a summary's frame figures stand for. The new templates come only
+  with `rigsignal assets install`, from the release that brings them on (add
+  `--upgrade` if you installed the assets of an older version), and count only for
+  indices made after it.
+
+#### Changed
+
+- Playing time counts from the moment the agent finds the game. Through 0.4.0
+  the idle time before it was counted too, so totals can grow more slowly from
+  now on. Hours already stored stay as they are.
+- The switches `cpu`, `memory`, `gpu`, `storage`, `network` and `frame_timing`
+  in the config file are obeyed. **If your file says `network = false`, from
+  `make install` or the Steam Deck guide, you get no network figures from this
+  version on; set it to `true` to have them.** `rigsignal status` names what is
+  off.
+- An agent that runs as an enabled service stays on after a Steam game started
+  with `rigsignal run`; after a game that isn't from Steam it stops as before.
+  So it records the time between games too: more rows, and on a handheld some
+  battery. A helper program left over after the game keeps its session open, where
+  the agent used to end with the game. If you don't want that, run
+  `systemctl --user disable rigsignal-agent`: `rigsignal run` then starts it for
+  each game and stops it afterwards.
+- After an edit of the config file, restart the agent:
+  `systemctl --user restart rigsignal-agent` (after `make install` it is a system
+  service: as root, without `--user`). After an update of an always-on agent,
+  `rigsignal run` restarts it as the next Steam game starts, unless a game is
+  already on. A system service, or an agent used without `rigsignal run`, you
+  restart yourself.
+- Linux: `game_rss_mb`, the virtual size and the page faults of a Steam game are
+  read from the biggest program that runs from its folder, if there is one.
+- Linux: a Steam game that moves to another process keeps its session, readings
+  and number. A second run within five seconds, or while helper processes of
+  the first remain, can count as the same play.
+- Each game in one run of the agent has a session id of its own. Through 0.4.0
+  games played while the agent stayed on shared one.
+- The time after a game is labelled idle, unless you set a label yourself. It keeps
+  that game's session id, but has no `rigsignal.game.name`: filter on that field to
+  see the game alone.
+- Gamescope reports its FPS once per 300 frames. Such a report counts for the time
+  since the one before it, no longer for one second, and has no stutter count.
+  In a summary's average FPS every report still counts alike, however long it took.
+
+#### Fixed
+
+- `rigsignal-agent diagnose gpu-boot` also tells if the graphics card stopped
+  answering, or could not be restarted, before the last restart of the PC. `ok`
+  means only that the card is listed and that the log shows none of the known
+  signs.
+- Switching straight from one game to another writes a summary for each.
+- In spool mode a game summary that the spool cannot take waits in memory. It is
+  tried again at every tick and at shutdown.
+- No second, empty summary under a game's name when its own could not be
+  delivered. Without spool mode, a summary that Elasticsearch does not take is
+  still lost.
+- Linux: when only helper processes of two Steam games are seen, detection keeps
+  to one of them from scan to scan.
+- Linux: major and minor page faults are no longer swapped. Rows already stored
+  stay swapped.
+- Windows: AMD's newer FSR files for upscaling and frame generation are
+  recognised. On Linux the agent mostly doesn't look into the game's own process
+  for them yet.
+- MangoHud rows logged before the agent started are no longer read.
+- `rigsignal run` keeps the player's own `MANGOHUD_CONFIG`.
+- The power that charges the battery is no longer shown as drain.
+- The Steam Deck guide no longer says that disk figures follow the game to the
+  SD card.
 
 ## [0.4.0] — 2026-12-06
 

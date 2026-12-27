@@ -178,6 +178,148 @@ fn gpu_boot_hardware_changed_exits_one() {
     );
 }
 
+const CARD_LOSS_SNAPSHOT: &str = "synthetic/precursor-current-healthy-pci-topology.txt";
+const CARD_LOSS_INVENTORY: &str = "synthetic/precursor-boot-inventory.txt";
+const CARD_LOSS_FIXTURE: &str = "synthetic/card-lost-prior-tail.log";
+
+#[test]
+fn gpu_boot_prior_card_loss_exits_one_from_tail_or_kernel_evidence() {
+    let state = TempState::new();
+    learn(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state);
+    for flag in ["--journal-prior-tail", "--journal-prior-kernel"] {
+        let output = offline(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state)
+            .arg(flag)
+            .arg(fixture(CARD_LOSS_FIXTURE))
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(status(&output), 1);
+        let diagnosis: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(diagnosis["verdict"], "card-lost-prior-boot");
+        let evidence = diagnosis["evidence"].to_string();
+        assert!(evidence.contains("23:16:46") && evidence.contains("03:00.1"));
+        assert!(evidence.contains("23:16:54") && evidence.contains("GPU reset end with ret = -19"));
+        if flag == "--journal-prior-kernel" {
+            assert!(diagnosis["missing_evidence"]
+                .to_string()
+                .contains("journal tail unavailable"));
+        }
+    }
+    let human = offline(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state)
+        .arg("--journal-prior-tail")
+        .arg(fixture(CARD_LOSS_FIXTURE))
+        .output()
+        .unwrap();
+    assert_eq!(status(&human), 1);
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(stdout
+        .lines()
+        .any(|line| line == "verdict: card-lost-prior-boot"));
+    assert!(stdout.lines().any(|line| {
+        line.starts_with("plain_language:")
+            && line.contains("23:16:46")
+            && line.contains("device inaccessible")
+    }));
+}
+
+#[test]
+fn gpu_boot_no_prior_log_and_empty_prior_log_both_report_history_unavailable() {
+    let state = TempState::new();
+    learn(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state);
+    let empty = state.0.with_file_name("empty.log");
+    fs::write(&empty, "").unwrap();
+
+    let omitted = offline(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_verdict(omitted, 0, "history-unavailable");
+
+    let provided = offline(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state)
+        .arg("--journal-prior-tail")
+        .arg(&empty)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_verdict(provided, 0, "history-unavailable");
+}
+
+#[test]
+fn gpu_boot_bounded_tail_reports_later_access_failure_after_the_first_is_cut() {
+    let state = TempState::new();
+    learn(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state);
+    let prior = state.0.with_file_name("flooded-tail.log");
+    let first = "2026-07-21T23:08:00+00:00 host kernel: amdgpu 0000:03:00.0: device lost from bus!";
+    let noise = format!(
+        "2026-07-21T23:09:00+00:00 host kernel: amdgpu 0000:03:00.0: {}\n",
+        "x".repeat(1024)
+    )
+    .repeat(1024);
+    let later = fs::read_to_string(fixture(CARD_LOSS_FIXTURE)).unwrap();
+    let recovery_only = later
+        .lines()
+        .filter(|line| !line.contains("device inaccessible"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (retained, expected_exit, expected_verdict) in [
+        (later.as_str(), 1, "card-lost-prior-boot"),
+        (recovery_only.as_str(), 1, "gpu-recovery-failed-prior-boot"),
+    ] {
+        fs::write(&prior, format!("{first}\n{noise}{retained}")).unwrap();
+        let output = offline(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state)
+            .arg("--journal-prior-tail")
+            .arg(&prior)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(status(&output), expected_exit);
+        let diagnosis: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(diagnosis["verdict"], expected_verdict);
+        assert!(diagnosis["missing_evidence"]
+            .to_string()
+            .contains("earlier records may be missing"));
+        let evidence = diagnosis["evidence"].to_string();
+        assert!(!evidence.contains("23:08:00"));
+        assert_eq!(
+            evidence.contains("23:16:46"),
+            expected_verdict == "card-lost-prior-boot"
+        );
+        assert!(evidence.contains("GPU reset end with ret = -19"));
+    }
+}
+
+#[test]
+fn gpu_boot_bounded_kernel_excerpt_lowers_ok_confidence() {
+    let state = TempState::new();
+    learn(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state);
+    let prior = state.0.with_file_name("large-kernel.log");
+    let record = format!(
+        "2026-07-21T23:09:00+00:00 host kernel: {}\n",
+        "x".repeat(1024)
+    );
+    for (count, confidence) in [(1, 0.92), (1024, 0.76)] {
+        fs::write(&prior, record.repeat(count)).unwrap();
+        let output = offline(CARD_LOSS_SNAPSHOT, CARD_LOSS_INVENTORY, &state)
+            .arg("--journal-prior-kernel")
+            .arg(&prior)
+            .arg("--journal-prior-tail")
+            .arg(fixture("synthetic/clean-tail-prior-tail.log"))
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(status(&output), 0);
+        let diagnosis: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(diagnosis["verdict"], "ok");
+        assert_eq!(diagnosis["confidence"].as_f64(), Some(confidence));
+        assert_eq!(
+            diagnosis["missing_evidence"]
+                .to_string()
+                .contains("later records may be missing"),
+            count > 1
+        );
+    }
+}
+
 #[test]
 fn gpu_boot_precursor_warning_deduplicates_overlapping_inputs() {
     let state = TempState::new();

@@ -1,0 +1,7 @@
+2026-07-21T23:13:00.000000+00:00 host kernel: amdgpu 0000:03:00.0: GPU initialized
+2026-07-21T23:16:46.100000+00:00 host kernel: snd_hda_intel 0000:03:00.1: Unable to change power state from D3hot to D0, device inaccessible
+2026-07-21T23:16:51.200000+00:00 host kernel: amdgpu 0000:03:00.0: amdgpu: Failed to disable gfxoff!
+2026-07-21T23:16:54.300000+00:00 host kernel: amdgpu 0000:03:00.0: GPU reset begin!
+2026-07-21T23:16:54.400000+00:00 host kernel: amdgpu 0000:03:00.0: GPU reset end with ret = -19
+2026-07-21T23:16:54.500000+00:00 host kernel: amdgpu 0000:03:00.0: GPU Recovery Failed: -19
+2026-07-21T23:18:00.000000+00:00 host systemd[1]: Reached target Shutdown.

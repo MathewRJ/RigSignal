@@ -3,7 +3,7 @@
 `rigsignal-agent diagnose gpu-boot` (D3) diagnoses an explicitly selected GPU
 slot that is absent or enumerates differently after boot. PCI sysfs is the
 authoritative presence and identity source; journald adds bounded, best-effort
-corroboration and AMD/amdgpu precursor context.
+corroboration, AMD/amdgpu precursor context, and reports of prior PCI access failures.
 
 ## Usage
 
@@ -45,15 +45,42 @@ has stopped presenting a local display.
 | `hardware-changed` | 1 | Identity relocated, was replaced at the BDF, or is ambiguous. |
 | `bus-absent` | 1 | Expected identity is absent and its BDF is empty or bridge-class. |
 | `precursor-warning` | 1 | Paired prior boot meets the scoped AMD/amdgpu precursor rule. |
-| `recovered` | 0 | A later healthy boot consumed one recorded bus-absence. |
-| `history-unavailable` | 0 | GPU is present but no paired prior history is available. |
-| `ok` | 0 | Baseline identity is present and no precursor matched. |
+| `card-lost-prior-boot` | 1 | The system lists the GPU, and its paired prior boot contains a kernel report of access failure on this card. |
+| `gpu-recovery-failed-prior-boot` | 1 | The system lists the GPU, and amdgpu reported failed recovery on the learned BDF in the paired prior boot. The retained log has no access failure for the card. |
+| `recovered` | 0 | The expected identity is present on a later boot, and the check consumed one pending bus-absence. |
+| `history-unavailable` | 0 | The GPU is present and paired history is insufficient to evaluate the prior-boot checks. |
+| `ok` | 0 | The system lists the GPU, and no pattern matched the available paired prior log. D3 does not test whether the card answers. |
 | incomplete/invalid invocation | 2 | Input/state/preflight error; details go to stderr. |
 
 Every diagnosis includes confidence basis, evidence, falsifier, supported
 scope, missing evidence, and nearest alternative. Findings say “most
 consistent with”; they do not establish an absolute cause. A failed journal
 query becomes missing evidence and cannot erase a sysfs finding.
+
+## Prior-boot card access and recovery
+
+D3 looks for an amdgpu `device lost from bus` report on the learned BDF, or a
+kernel `device inaccessible` report on a function with the same PCI domain,
+bus, and device number. An amdgpu `GPU Recovery Failed: -19` or
+`GPU reset end with ret = -19` on the learned BDF raises confidence when
+an access failure is present. On its own, a recovery report means the driver
+could not restart the card, and the retained log leaves PCI responsiveness
+unknown. The evidence includes the reported time and BDF.
+
+The verdict table is in precedence order. A current PCI finding or a matched
+precursor takes priority. `bus-absent` and `precursor-warning` include any
+paired access or recovery report in their evidence. `precursor-warning` and
+both standalone prior-boot findings also report an earlier pending bus-absence
+and preserve it for a later `recovered` result.
+
+The access check scans the retained paired records across the prior boot,
+since a card can become inaccessible hours before shutdown. The precursor
+still uses the last 900 seconds. Live collection retains up to 1 MiB per prior
+journal source and caps the full tail at 2,048 entries. A flood can push
+earlier records out of the retained end. D3 reports byte limits and reports
+the tail's entry cap when the kernel excerpt is absent or byte-capped. A
+byte-capped kernel excerpt lowers confidence in `ok`. A retained access or
+recovery report still counts when the full tail is unavailable.
 
 ## Collection caveats and privacy
 
