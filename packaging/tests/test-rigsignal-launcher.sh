@@ -800,11 +800,18 @@ echo "rigsignal launcher start honesty guard: PASS (7 scenarios)"
 
 # ── `rigsignal run` must keep the player's own words for MangoHud ─────────────
 #
-# The stand-in game below does what MangoHud 0.8.1 to 0.8.4 do with their settings
-# (read in its source code, not tried with a real one): they read the settings file
-# only when MANGOHUD_CONFIG is unset or holds the word read_cfg, the last word on a
-# setting wins, the log goes to output_folder, and with the overlay hidden by
-# no_display the log never starts.
+# The stand-in game below does what MangoHud 0.8.1 to 0.8.4 do, by their source. That
+# a log comes with alpha=0 and nothing is drawn was also seen with a real 0.8.4:
+# - overlay_params.cpp, parse_overlay_config: `if (!env || read_cfg)` the settings file
+#   is read, and MANGOHUD_CONFIG is read again after it. The last word wins.
+# - overlay.cpp, update_hud_info: `if (!params.no_display || logger->is_active())` the
+#   frame is counted. Only there, in update_hud_info_with_frametime, does autostart_log
+#   start the log. So with no_display it never starts (0.8.5 mends this).
+# - overlay.cpp, overlay_new_frame: `PushStyleVar(ImGuiStyleVar_Alpha, params.alpha)`,
+#   and ImGui::Begin: `if (style.Alpha <= 0.0f)` the window is hidden, with the red dot
+#   and the table at the end of a log. The log knows nothing of alpha.
+# - logging.cpp: the log goes to output_folder, or to HOME without one. No folder is
+#   made; without it comes "Failed to write log file".
 
 run_tmp="$test_tmp/run"
 mkdir -p "$run_tmp/bin"
@@ -839,8 +846,11 @@ esac
 settings="$(printf '%s\n%s\n' "$settings" "${MANGOHUD_CONFIG-}" | tr ',' '\n')"
 setting() { printf '%s\n' "$settings" | sed -n "s/ *#.*//; s/^$1 *= *//p" | tail -n 1; }
 printf 'capped at %s\n' "$(setting fps_limit)"
-if [ "$(setting autostart_log)" = 1 ] && [ "$(setting no_display)" != 1 ]; then
-    { echo 'fps,frametime' > "$(setting output_folder)/game.csv"; } 2>/dev/null \
+[ "$(setting no_display)" != 1 ] || exit 0
+[ "$(setting alpha)" = 0 ] || echo 'overlay drawn'
+if [ "$(setting autostart_log)" = 1 ]; then
+    folder="$(setting output_folder)"
+    { echo 'fps,frametime' > "${folder:-$HOME}/game.csv"; } 2>/dev/null \
         || echo 'Failed to write log file'
 fi
 SH
@@ -853,12 +863,17 @@ run_fail() {
     run_failures=$((run_failures + 1))
 }
 
-# $1 = name; sets player_home and log_dir. The settings are the two lines that the
-# installer writes, and the folder is there.
+# $1 = name, $2 = no-folder on a new PC; sets player_home, log_dir and own_dir, the folder
+# for the logs that the launcher itself asks for. The settings are
+# the two lines that the installer writes. It makes no folder for the logs. With a
+# config file of their own nobody's test depends on the /etc/rigsignal of this PC.
 new_player() {
     player_home="$run_tmp/$1"
     log_dir="$player_home/.local/share/MangoHud"
-    mkdir -p "$player_home/.config/MangoHud" "$log_dir"
+    own_dir="$player_home/.local/share/rigsignal/mangohud"
+    mkdir -p "$player_home/.config/MangoHud" "$player_home/.config/rigsignal"
+    echo '[collection]' > "$player_home/.config/rigsignal/rigsignal.toml"
+    [ "${2-}" = no-folder ] || mkdir -p "$log_dir"
     printf '%s\n' "output_folder=$log_dir" 'autostart_log=1' \
         > "$player_home/.config/MangoHud/MangoHud.conf"
 }
@@ -873,45 +888,146 @@ run_game() {     # $@ = the player's environment; prints what the game printed
 new_player overlay-shown
 run_out="$(run_game RIGSIGNAL_MANGOHUD=display)"
 [ -f "$log_dir/game.csv" ] || run_fail "overlay-shown: no frame log: $run_out"
+case "$run_out" in *'overlay drawn'*) ;; *) run_fail "overlay-shown: no overlay: $run_out" ;; esac
 run_out="$(run_game RIGSIGNAL_MANGOHUD=display MANGOHUD_CONFIG=fps_limit=60)"
 case "$run_out" in
-    *'MANGOHUD_CONFIG=fps_limit=60'*'capped at 60'*) ;;
+    *'MANGOHUD_CONFIG='*'fps_limit=60'*'capped at 60'*'overlay drawn'*) ;;
     *) run_fail "overlay-shown: the player's MANGOHUD_CONFIG is gone: $run_out" ;;
 esac
+# With words of their own MangoHud reads no file, and there is a log all the same.
+new_player shown-own-words
+run_out="$(run_game RIGSIGNAL_MANGOHUD=display MANGOHUD_CONFIG=fps_limit=60)"
+[ -f "$own_dir/game.csv" ] || run_fail "shown-own-words: no frame log: $run_out"
+case "$run_out" in
+    *',fps_limit=60'$'\n'*) ;;
+    *) run_fail "shown-own-words: the player's words are not the last: $run_out" ;;
+esac
+# Whoever has the file read as well keeps the folder that the file names.
+new_player shown-own-file
+mkdir "$player_home/mine"
+printf '%s\n' "output_folder=$player_home/mine" >> "$player_home/.config/MangoHud/MangoHud.conf"
+run_out="$(run_game RIGSIGNAL_MANGOHUD=display MANGOHUD_CONFIG=read_cfg,fps_limit=60)"
+[ -f "$player_home/mine/game.csv" ] || run_fail "shown-own-file: no log in their folder: $run_out"
 
-# A KNOWN GAP, not a wish: the plain launch option hides the overlay, and no frame
-# log comes, not even when the settings file is read. Change this test when that is
-# fixed.
-new_player plain
+# The plain launch option: nothing is drawn, and there is a frame log.
 for own in '' read_cfg; do
+    new_player "plain-$own"
+    echo 'fps_limit=30' >> "$player_home/.config/MangoHud/MangoHud.conf"
     run_out="$(run_game ${own:+"MANGOHUD_CONFIG=$own"})"
-    case "$run_out" in
-        *no_display=1*) ;;
-        *) run_fail "plain: the overlay is no longer hidden: $run_out" ;;
+    # Only with the player's read_cfg is their settings file read.
+    case "$own/$run_out" in
+        read_cfg/*'capped at 30'* | /*'capped at ') ;;
+        *) run_fail "plain $own: the settings file: $run_out" ;;
     esac
-    [ ! -e "$log_dir/game.csv" ] || run_fail "plain: there is a frame log now: $run_out"
+    case "$run_out" in *'overlay drawn'*) run_fail "plain $own: the overlay is drawn: $run_out" ;; esac
+    [ -f "$own_dir/game.csv" ] || run_fail "plain $own: no frame log: $run_out"
+done
+
+# On a new PC nobody has made the folder for the logs yet. The agent reads
+# /tmp/MangoHud only while there is no ~/.local/share/MangoHud, so whoever logs there
+# must not get the other one. A PC that has a /tmp/MangoHud can't be such a new PC.
+ran='20 scenarios'
+if [ -e /tmp/MangoHud ]; then
+    ran='15 scenarios, 5 skipped'
+    echo "run/new-pc and tmp-folder: SKIPPED, this PC has a /tmp/MangoHud"
+else
+    for word in RIGSIGNAL_MANGOHUD=auto RIGSIGNAL_MANGOHUD=display MANGOHUD=1; do
+        new_player "new-pc-$word" no-folder
+        run_out="$(run_game "$word")"
+        [ "$word" != RIGSIGNAL_MANGOHUD=auto ] || log_dir="$own_dir"
+        [ -f "$log_dir/game.csv" ] || run_fail "new-pc $word: no frame log: $run_out"
+    done
+    for word in RIGSIGNAL_MANGOHUD=auto RIGSIGNAL_MANGOHUD=display; do
+        new_player "tmp-folder-$word" no-folder
+        printf '%s\n' 'output_folder=/tmp/MangoHud' 'autostart_log=1' \
+            > "$player_home/.config/MangoHud/MangoHud.conf"
+        mkdir /tmp/MangoHud
+        run_out="$(run_game "$word")" || true
+        mv /tmp/MangoHud "$player_home/logs"
+        [ "$word" = RIGSIGNAL_MANGOHUD=auto ] || own_dir="$player_home/logs"
+        [ -f "$own_dir/game.csv" ] ||
+            run_fail "tmp-folder $word: no frame log in $own_dir: $run_out"
+        [ ! -e "$log_dir" ] || run_fail "tmp-folder $word: a new folder hides /tmp/MangoHud"
+    done
+fi
+
+# Gaming Mode: the agent reads Gamescope's pipe and no log, so none is written. With
+# frame timing switched off in the config file it reads neither.
+for why in gaming timing-off; do
+    for round in 'auto no_display=1,fps_limit=60' 'display fps_limit=60'; do
+        new_player "$why-${round%% *}" no-folder
+        if [ "$why" = gaming ]; then
+            mkdir -p "$player_home/runtime/gamescope.1"
+            mkfifo "$player_home/runtime/gamescope.1/stats.pipe"
+        else
+            echo 'frame_timing = false' >> "$player_home/.config/rigsignal/rigsignal.toml"
+        fi
+        run_out="$(run_game "RIGSIGNAL_MANGOHUD=${round%% *}" MANGOHUD_CONFIG=fps_limit=60)"
+        case "$run_out" in
+            *"MANGOHUD_CONFIG=${round#* }"$'\n'*) ;;
+            *) run_fail "$why ${round%% *}: other words than '${round#* }': $run_out" ;;
+        esac
+        for made in "$log_dir" "$own_dir"; do
+            [ ! -e "$made" ] || run_fail "$why ${round%% *}: a folder for logs that nobody reads"
+        done
+    done
 done
 
 # What the player set stays, after the launcher's own word, so that it wins.
 new_player own-words
 run_out="$(run_game MANGOHUD_CONFIG=fps_limit=60,position=top-right)"
 case "$run_out" in
-    *'MANGOHUD_CONFIG=no_display=1,fps_limit=60,position=top-right'*'capped at 60'*) ;;
+    *'MANGOHUD_CONFIG='*',fps_limit=60,position=top-right'*'capped at 60'*) ;;
     *) run_fail "own-words: the player's MANGOHUD_CONFIG is gone: $run_out" ;;
 esac
-run_out="$(run_game MANGOHUD_CONFIG=read_cfg,no_display=0)"
-[ -f "$log_dir/game.csv" ] || run_fail "own-words: the player's words don't win: $run_out"
+# Their no_display hides the overlay in MangoHud's own way, and that means no log.
+new_player own-no-display
+run_out="$(run_game MANGOHUD_CONFIG=no_display=1)"
+[ ! -e "$own_dir/game.csv" ] || run_fail "own-no-display: a log under no_display: $run_out"
+run_out="$(run_game MANGOHUD_CONFIG=no_display=0,alpha=1)"
+case "$run_out" in
+    *'overlay drawn'*) ;;
+    *) run_fail "own-words: the player's words don't win: $run_out" ;;
+esac
 
-# Opted out, nothing is set.
-new_player opted-out
+# Opted out, nothing is set and no folder made.
+new_player opted-out no-folder
 run_out="$(run_game RIGSIGNAL_MANGOHUD=0)"
 case "$run_out" in
     *MANGOHUD=unset*MANGOHUD_CONFIG=unset*) ;;
     *) run_fail "opted-out: MangoHud was switched on: $run_out" ;;
 esac
+for made in "$log_dir" "$own_dir"; do
+    [ ! -e "$made" ] || run_fail "opted-out: a folder for logs that nobody asked for"
+done
+
+# At the start of a game the finished logs in RigSignal's own folder go, and nothing
+# else: no log of the last day, no other file, and none in a folder of the player's.
+for word in RIGSIGNAL_MANGOHUD=auto RIGSIGNAL_MANGOHUD=display RIGSIGNAL_MANGOHUD=0; do
+    new_player "old-logs-$word"
+    mkdir -p "$own_dir/theirs" "$player_home/linked"
+    for old in "$own_dir/old game.csv" "$own_dir/notes.txt" "$own_dir/theirs/old.csv" \
+        "$log_dir/old.csv" "$player_home/linked/old.csv"; do
+        echo 60 > "$old"
+        touch -d '25 hours ago' "$old"
+    done
+    echo 60 > "$own_dir/running.csv"
+    touch -d '23 hours ago' "$own_dir/running.csv"
+    run_out="$(run_game "$word")"
+    [ ! -e "$own_dir/old game.csv" ] || run_fail "old-logs $word: an old log is still there"
+    for kept in "$own_dir/running.csv" "$own_dir/notes.txt" "$own_dir/theirs/old.csv" \
+        "$log_dir/old.csv"; do
+        [ -f "$kept" ] || run_fail "old-logs $word: gone: ${kept#"$player_home/"}"
+    done
+    # Nor through a link that stands in the folder's place.
+    mv "$own_dir" "$own_dir.before"
+    ln -s "$player_home/linked" "$own_dir"
+    run_out="$(run_game "$word")"
+    [ -f "$player_home/linked/old.csv" ] || run_fail "old-logs $word: gone behind a link"
+done
 
 [ "$run_failures" -eq 0 ] || { echo "rigsignal run: $run_failures checks failed" >&2; exit 1; }
-echo "rigsignal launcher MangoHud settings guard: PASS (4 scenarios)"
+echo "rigsignal launcher MangoHud settings guard: PASS ($ran)"
 
 # ── `rigsignal run` must leave the always-on agent on after a Steam game ──────
 #

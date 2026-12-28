@@ -123,7 +123,7 @@ Frame data (`rigsignal.frame`) requires MangoHud. All other 7 metric streams wor
 
 The launch line, the log folder and the two MangoHud settings stand in [steam-setup.md](steam-setup.md).
 
-On Steam Deck, MangoHud is included by default — enable the overlay in Quick Access.
+On Steam Deck, MangoHud is included; its overlay needn't be switched on.
 
 ## Next steps
 

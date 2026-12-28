@@ -2046,20 +2046,46 @@ cmd_run() {
     # We export MANGOHUD=1 rather than wrapping with the `mangohud` binary so
     # that the Steam Linux Runtime (pressure-vessel) uses its own bundled MangoHud
     # layer — the host binary cannot inject across the container boundary.
-    # autostart_log=1 is written to ~/.config/MangoHud/MangoHud.conf by the
-    # installer so it applies unconditionally; no_display=1 hides the overlay.
+    # MangoHud reads no settings file once MANGOHUD_CONFIG is set, so the words for
+    # the log stand there too, and it doesn't make the folder. alpha=0 hides the
+    # overlay: under no_display=1 MangoHud up to 0.8.4 never starts the log.
     # The player's own MANGOHUD_CONFIG comes after it, so that their words win.
     # Set RIGSIGNAL_MANGOHUD=0 to opt out entirely.
     # Set RIGSIGNAL_MANGOHUD=display to show the overlay.
+    # The logs asked for here go to a folder of RigSignal's own, which the agent reads.
+    _mh_dir="$HOME/.local/share/rigsignal/mangohud"
+    _mh_hide=alpha=0 _mh_log="autostart_log=1,output_folder=$_mh_dir,"
+    # Beside a Gamescope pipe the agent reads no log, so none is asked for.
+    for _mh_pipe in "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/gamescope.*/stats.pipe; do
+        [ ! -p "$_mh_pipe" ] || _mh_hide=no_display=1 _mh_log=""
+    done
+    # Nor if frame timing is switched off in the config file.
+    _cfg="$CONFIG_FILE"
+    [ -f "$_cfg" ] || _cfg=/etc/rigsignal/rigsignal.toml # as the agent does
+    [ "$(toml_get_section collection frame_timing "$_cfg")" != false ] || _mh_hide=no_display=1 _mh_log=""
+    # MangoHud never clears its logs. One that grew in the last day may belong to a game
+    # that still runs, perhaps paused; an older one the agent has read. No other folder
+    # is touched.
+    find "$_mh_dir" -maxdepth 1 -type f -name '*.csv' -mmin +1440 -delete 2>/dev/null || true
+    if [ -n "$_mh_log" ] && [ "${RIGSIGNAL_MANGOHUD:-auto}" != 0 ]; then
+        mkdir -p "$_mh_dir" 2>/dev/null || true
+        # With the overlay shown MangoHud's settings file names the folder, as a rule this
+        # one. The agent reads /tmp/MangoHud only while it isn't there.
+        [ -d /tmp/MangoHud ] || mkdir -p "$HOME/.local/share/MangoHud" 2>/dev/null || true
+    fi
     if [ "${RIGSIGNAL_MANGOHUD:-auto}" != "0" ] && [ -z "${MANGOHUD:-}" ]; then
         MANGOHUD=1
         export MANGOHUD
-        _llog "cmd_run: MANGOHUD=1 set (SLR bundled MangoHud, autostart_log via conf)"
+        _llog "cmd_run: MANGOHUD=1 set (SLR bundled MangoHud)"
         if [ "${RIGSIGNAL_MANGOHUD:-auto}" != "display" ]; then
-            MANGOHUD_CONFIG="no_display=1${MANGOHUD_CONFIG:+,$MANGOHUD_CONFIG}"
+            MANGOHUD_CONFIG="$_mh_log$_mh_hide${MANGOHUD_CONFIG:+,$MANGOHUD_CONFIG}"
             export MANGOHUD_CONFIG
             _llog "cmd_run: MANGOHUD_CONFIG=$MANGOHUD_CONFIG (overlay hidden)"
         else
+            case ",${MANGOHUD_CONFIG:-read_cfg}," in
+                *,read_cfg,*) ;; # the settings file is read
+                *) MANGOHUD_CONFIG="$_mh_log$MANGOHUD_CONFIG" ;;
+            esac
             _llog "cmd_run: RIGSIGNAL_MANGOHUD=display — overlay visible"
         fi
     fi

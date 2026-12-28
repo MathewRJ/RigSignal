@@ -1246,6 +1246,144 @@ mod tests {
         assert_eq!(events, expected);
     }
 
+    /// A folder of its own with these files.
+    #[cfg(unix)]
+    fn fake_home(files: &[(&str, &str)]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("gp-home-test-{}", Uuid::new_v4()));
+        for (name, text) in files {
+            let file = home.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        home
+    }
+
+    /// A stand-in for /proc: the pid, the variables and the command line of each
+    /// process. No real process has a pid above five million.
+    #[cfg(unix)]
+    fn fake_proc(processes: &[(u32, &str, &str)]) -> PathBuf {
+        let mut files = Vec::new();
+        for (pid, environ, command) in processes {
+            files.push((format!("{pid}/environ"), *environ));
+            files.push((format!("{pid}/cmdline"), *command));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        fake_home(&files)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gog_game_of_heroic_is_found_with_its_title() {
+        // Heroic's list of installed GOG games has no titles; its library has.
+        let installed = r#"{"installed": [{"appName": "1207658883", "is_dlc": false}]}"#;
+        let library = r#"{"games": [{"app_name": "1207658883", "title": "Age of Wonders"}],
+            "__timestamp": {"games": "Thu Dec 24 2026"}}"#;
+        let environ = "SteamGameId=heroic-Age of Wonders\0HEROIC_APP_NAME=1207658883\0";
+        let proc = fake_proc(&[(5_000_400, environ, "gogdl\0launch\0")]);
+        let mut found = Vec::new();
+        for config in [".config", ".var/app/com.heroicgameslauncher.hgl/config"] {
+            let list = format!("{config}/heroic/gog_store/installed.json");
+            let store = format!("{config}/heroic/store_cache/gog_library.json");
+            let home = fake_home(&[(list.as_str(), installed), (store.as_str(), library)]);
+            let game = scan_for_heroic_game_in(&proc, &home);
+            found.push(game.map(|game| (game.display_name, game.launcher.unwrap())));
+        }
+        let title = "Age of Wonders".to_string();
+        let expected = Some((title, "Heroic \u{2014} GOG".to_string()));
+        assert_eq!(found, [expected.clone(), expected]);
+    }
+
+    #[cfg(unix)]
+    const HEROIC_EPIC: (&str, &str) = (
+        ".config/heroic/legendaryConfig/legendary/installed.json",
+        r#"{"Catnip": {"app_name": "Catnip", "title": "Borderlands 3", "is_dlc": false}}"#,
+    );
+
+    #[test]
+    #[cfg(unix)]
+    fn epic_game_of_heroic_is_found_whatever_its_steam_id_says() {
+        let home = fake_home(&[HEROIC_EPIC]);
+        let mut found = Vec::new();
+        for environ in [
+            "SteamGameId=heroic-Catnip\0",
+            // The name of the folder, as Heroic writes it.
+            "SteamGameId=heroic-Borderlands3\0HEROIC_APP_NAME=Catnip\0",
+            // umu puts its own number there.
+            "SteamGameId=397540\0HEROIC_APP_NAME=Catnip\0",
+            "SteamGameId=397540\0",
+        ] {
+            let proc = fake_proc(&[(5_000_400, environ, "legendary\0")]);
+            found.push(scan_for_heroic_game_in(&proc, &home).is_some());
+        }
+        assert_eq!(found, [true, true, true, false]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn game_with_a_steam_number_from_umu_has_the_name_of_its_launcher() {
+        let home = fake_home(&[HEROIC_EPIC]);
+        let of_heroic = "SteamGameId=heroic-Catnip\0HEROIC_APP_NAME=Catnip\0";
+        // In no Steam library, so its name is only the number.
+        let number = format!("SteamAppId={GAME}\0");
+        let in_umu = format!("{number}SteamGameId={GAME}\0HEROIC_APP_NAME=Catnip\0");
+        let starter = (5_000_400, of_heroic, "legendary\0");
+        let game = (5_000_410, in_umu.as_str(), "Z:\\x\\Borderlands3.exe\0");
+        let of_steam = (5_000_420, number.as_str(), "foo\0");
+        let mut names = Vec::new();
+        for processes in [
+            vec![starter],
+            vec![starter, game],
+            vec![game],
+            vec![of_steam],
+            // Two games: the one of Steam goes first, as in the release.
+            vec![starter, of_steam],
+        ] {
+            let proc = fake_proc(&processes);
+            let steam = scan_for_steam_game_in(&proc, None);
+            let launcher = || scan_for_heroic_game_in(&proc, &home);
+            let found = steam_or_launcher(steam, None, launcher);
+            names.push(found.unwrap().display_name);
+        }
+        let title = "Borderlands 3".to_string();
+        let number = format!("App {GAME}");
+        let expected = [&title, &title, &title, &number, &number];
+        assert_eq!(names.iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn game_that_steam_has_too_does_not_change_its_launcher_while_it_runs() {
+        let steam = Target::from_steam("Foo".into(), 7, 2, vec![2], None, None, None);
+        let heroic = Target {
+            source: TargetSource::Heroic,
+            display_name: "Foo of Heroic".into(),
+            steam_app_id: None,
+            all_pids: vec![1, 2],
+            ..steam.clone()
+        };
+        let ended = Target {
+            all_pids: vec![1],
+            ..heroic.clone()
+        };
+        let source = |followed: Option<&Target>, launcher: &Target| {
+            let found = steam_or_launcher(Some(steam.clone()), followed, || Some(launcher.clone()));
+            found.unwrap().source
+        };
+        let found = [
+            source(None, &heroic),
+            source(Some(&steam), &heroic),
+            source(Some(&heroic), &heroic),
+            source(Some(&heroic), &ended), // the game of Steam is another one
+        ];
+        let expected = [
+            TargetSource::Steam,
+            TargetSource::Steam,
+            TargetSource::Heroic,
+            TargetSource::Steam,
+        ];
+        assert_eq!(found, expected);
+    }
+
     #[test]
     #[cfg(unix)]
     fn test_lutris_slug_to_title() {
@@ -1795,16 +1933,12 @@ enum HeroicStore {
     Gog,
 }
 
-/// Probe all known Heroic installed.json paths (native + Flatpak, Epic + GOG).
-/// Returns (app_name, display_title, store) for every non-DLC installed game.
-/// Deduplicates by app_name across all four candidate paths.
+/// Probe all known Heroic game lists (native + Flatpak, Epic + GOG).
+/// Returns (app_name, display_title, store) for every non-DLC installed game, and
+/// for all GOG games of the library: the list of the installed ones has no titles.
+/// Deduplicates by app_name across all candidate paths.
 #[cfg(unix)]
-fn heroic_installed_games() -> Vec<(String, String, HeroicStore)> {
-    let home = match std::env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => return Vec::new(),
-    };
-
+fn heroic_installed_games(home: &std::path::Path) -> Vec<(String, String, HeroicStore)> {
     let candidates: &[(&str, HeroicStore)] = &[
         (
             ".config/heroic/legendaryConfig/legendary/installed.json",
@@ -1822,13 +1956,21 @@ fn heroic_installed_games() -> Vec<(String, String, HeroicStore)> {
             ".var/app/com.heroicgameslauncher.hgl/config/heroic/gog_store/installed.json",
             HeroicStore::Gog,
         ),
+        (
+            ".config/heroic/store_cache/gog_library.json",
+            HeroicStore::Gog,
+        ),
+        (
+            ".var/app/com.heroicgameslauncher.hgl/config/heroic/store_cache/gog_library.json",
+            HeroicStore::Gog,
+        ),
     ];
 
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut result: Vec<(String, String, HeroicStore)> = Vec::new();
 
     for &(rel, store) in candidates {
-        let path = PathBuf::from(&home).join(rel);
+        let path = home.join(rel);
         if !path.exists() {
             continue;
         }
@@ -1847,6 +1989,7 @@ fn heroic_installed_games() -> Vec<(String, String, HeroicStore)> {
                 continue;
             }
         };
+        let json = json.get("games").unwrap_or(&json); // the library's list
 
         // Object format (Legendary: keyed by app_name UUID; newer GOG: keyed by appName).
         if let Some(obj) = json.as_object() {
@@ -1868,7 +2011,7 @@ fn heroic_installed_games() -> Vec<(String, String, HeroicStore)> {
                 }
             }
         } else if let Some(arr) = json.as_array() {
-            // Array format (older GOG builds).
+            // Array format (the GOG library; older GOG builds).
             for val in arr {
                 let app_name = val
                     .get("appName")
@@ -1894,17 +2037,27 @@ fn heroic_installed_games() -> Vec<(String, String, HeroicStore)> {
 }
 
 /// Detect a running Heroic-managed game by scanning /proc/*/environ for
-/// `SteamGameId=heroic-<AppName>`. Heroic sets this env var on child processes
+/// `HEROIC_APP_NAME=<AppName>`. Heroic sets this env var on child processes
 /// for both Epic (via Legendary) and GOG (via gogdl) games. The app_name
-/// suffix is a UUID hash for Epic games (e.g. `a7594e61a4f24e6d9495ea959749598e`).
+/// is a UUID hash for many Epic games (e.g. `a7594e61a4f24e6d9495ea959749598e`).
+/// `SteamGameId=heroic-<...>` can hold the name of the game's folder instead, and
+/// umu writes over it; it counts only where the other is missing.
 #[cfg(unix)]
 pub(crate) fn scan_for_heroic_game() -> Option<Target> {
-    let installed = heroic_installed_games();
+    let home = std::env::var("HOME").ok()?;
+    let proc = std::path::Path::new("/proc");
+    scan_for_heroic_game_in(proc, std::path::Path::new(&home))
+}
+
+/// The scan of given folders.
+#[cfg(unix)]
+fn scan_for_heroic_game_in(proc: &std::path::Path, home: &std::path::Path) -> Option<Target> {
+    let installed = heroic_installed_games(home);
     if installed.is_empty() {
         return None;
     }
 
-    let pids: Vec<u32> = std::fs::read_dir("/proc")
+    let pids: Vec<u32> = std::fs::read_dir(proc)
         .ok()?
         .filter_map(|e| e.ok())
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
@@ -1912,10 +2065,11 @@ pub(crate) fn scan_for_heroic_game() -> Option<Target> {
 
     let mut heroic_pids: HashMap<String, Vec<u32>> = HashMap::new();
     for &pid in &pids {
-        if let Some(env) = read_environ(pid) {
+        if let Some(env) = read_environ_in(proc, pid) {
             if let Some(app_name) = env
-                .get("SteamGameId")
-                .and_then(|v| v.strip_prefix("heroic-"))
+                .get("HEROIC_APP_NAME")
+                .map(String::as_str)
+                .or_else(|| env.get("SteamGameId")?.strip_prefix("heroic-"))
             {
                 heroic_pids
                     .entry(app_name.to_string())
@@ -1938,7 +2092,7 @@ pub(crate) fn scan_for_heroic_game() -> Option<Target> {
                 HeroicStore::Epic => "Heroic \u{2014} Epic".to_string(),
                 HeroicStore::Gog => "Heroic \u{2014} GOG".to_string(),
             });
-            let env = read_environ(pid).unwrap_or_default();
+            let env = read_environ_in(proc, pid).unwrap_or_default();
             let (graphics_api, _) = graphics_api_with_maps_fallback(&env, pid);
             let proton_version = proton_version_from_env(&env);
             let dxvk_version = dxvk_version_from_env(&env);
@@ -2140,12 +2294,34 @@ pub(crate) fn scan_for_bottles_game() -> Option<Target> {
 /// is wired in (B3 follow-up: Steam registry + ETW game detection).
 #[cfg(unix)]
 pub fn scan_for_game(followed: Option<&Target>) -> Option<Target> {
-    scan_for_steam_game(followed)
-        .or_else(scan_for_lutris_game)
-        .or_else(scan_for_heroic_game)
-        .or_else(scan_for_bottles_game)
+    steam_or_launcher(scan_for_steam_game(followed), followed, || {
+        scan_for_lutris_game()
+            .or_else(scan_for_heroic_game)
+            .or_else(scan_for_bottles_game)
+    })
     // B2.7 (UserSpecified) is resolved at startup via resolve_user_target() in main.rs,
     // not polled here — user targets are pinned, not re-scanned every 5 s.
+}
+
+/// The game of Steam, else the one of another launcher. umu, which runs Proton for
+/// Heroic and Lutris, can give their games a Steam app id. So a game that no Steam
+/// library knows, or that began as a launcher's, is the launcher's as long as both
+/// name one of the same processes.
+#[cfg(unix)]
+fn steam_or_launcher(
+    steam: Option<Target>,
+    followed: Option<&Target>,
+    launcher: impl FnOnce() -> Option<Target>,
+) -> Option<Target> {
+    let Some(game) = steam else {
+        return launcher();
+    };
+    let has_name = game.display_name != format!("App {}", game.steam_app_id.unwrap_or(0));
+    if has_name && followed.is_none_or(|last| last.source == TargetSource::Steam) {
+        return Some(game);
+    }
+    let is_same = |other: &Target| other.all_pids.iter().any(|p| game.all_pids.contains(p));
+    launcher().filter(is_same).or(Some(game))
 }
 
 #[cfg(windows)]

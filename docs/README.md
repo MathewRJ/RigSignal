@@ -129,7 +129,8 @@ setups where agent output is redirected to a file and read by Elastic Agent.
 
 **Frame timing data is missing**
 
-MangoHud is not installed, its overlay is hidden, or its log folder or settings are missing: see
+MangoHud is not installed, the game wasn't started with `rigsignal run` or draws with OpenGL, `frame_timing` is
+switched off in the config file, or MangoHud was told to write no log: see
 [steam-setup.md](steam-setup.md). All other
 metric streams work without MangoHud.
 

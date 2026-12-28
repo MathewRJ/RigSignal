@@ -11,16 +11,36 @@ rigsignal run %command%
 That's it. RigSignal starts automatically when you launch the game and stops
 when you exit, unless it is always on (see below). The session is labelled automatically (e.g. `starfield-20260414-1`).
 
-Outside Gaming Mode, MangoHud writes no log while its overlay is hidden, and `rigsignal run` hides it
-unless you say otherwise. For frame figures there, use
-`RIGSIGNAL_MANGOHUD=display rigsignal run %command%`, which shows the overlay. Two things must be there:
+Outside Gaming Mode the frame figures come from MangoHud's log. What follows holds from version 0.5.0 on
+(`rigsignal-agent --version`). With 0.4.0 there is no log while the overlay is hidden: use
+`RIGSIGNAL_MANGOHUD=display rigsignal run %command%`, and make the folder for the logs once,
+`mkdir -p ~/.local/share/MangoHud`. An agent that is already on wants a restart after that:
+`systemctl --user restart rigsignal-agent`. The log also needs the two lines for `MangoHud.conf` further down.
 
-- The folder for the logs, which MangoHud doesn't make itself: `mkdir -p ~/.local/share/MangoHud`. If the agent is
-  already on, restart it afterwards: it chooses the folder when it starts.
-- These two lines in `~/.config/MangoHud/MangoHud.conf`. The one-line installer writes them
-  if the file doesn't name them yet; after any other way of installing, add them yourself, with your own
-  home folder. If you set `MANGOHUD_CONFIG` yourself, MangoHud reads this file only if the word
-  `read_cfg` stands in it:
+`rigsignal run` switches MangoHud on with its
+overlay hidden, asks for the log and makes a folder of its own for it, `~/.local/share/rigsignal/mangohud`. With
+`frame_timing = false` in RigSignal's config file it asks for none. Good to know:
+
+- To see the overlay, use `RIGSIGNAL_MANGOHUD=display rigsignal run %command%`. The overlay's hotkey doesn't bring
+  a hidden one back.
+- Your own `MANGOHUD_CONFIG` is kept, and its words win. With `no_display` in it, MangoHud up to 0.8.4 writes no log.
+- With the overlay hidden, MangoHud reads your `~/.config/MangoHud/MangoHud.conf` only if you set
+  `MANGOHUD_CONFIG=read_cfg`. The log still goes to RigSignal's folder then, not to one that your file names.
+- A native Linux game that draws with OpenGL gets no log this way.
+- At 120 FPS an hour of play makes a log of about 48 MB, by estimate. At each start of a game
+  `rigsignal run` removes every `.csv` file in that folder that hasn't changed for a day. A log you want to keep,
+  copy before, or name a folder of your own: `MANGOHUD_CONFIG=output_folder=/home/<you>/logs`. The agent doesn't
+  read that one.
+- If you show the overlay with `RIGSIGNAL_MANGOHUD=display` and set a `MANGOHUD_CONFIG` of your own without
+  `read_cfg` in it, the log as a rule goes to RigSignal's folder too, unless your words name another.
+- Logs in any other folder are never removed. So with `RIGSIGNAL_MANGOHUD=display` the logs that your
+  `MangoHud.conf` asks for stay until you remove them, and `frame_timing = false` doesn't stop them.
+- If a Gamescope session of the same login has left its statistics pipe behind, RigSignal still takes it for Gaming
+  Mode, and there are no frame figures.
+
+With the overlay shown, and no `MANGOHUD_CONFIG` of your own or one with `read_cfg` in it, the log needs these two
+lines in `~/.config/MangoHud/MangoHud.conf`. The one-line installer writes them if the file doesn't name them yet;
+after any other way of installing, add them yourself, with your own home folder:
 
 ```ini
 output_folder=/home/<you>/.local/share/MangoHud
