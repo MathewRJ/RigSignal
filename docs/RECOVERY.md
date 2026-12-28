@@ -31,5 +31,17 @@ auto-restore the object.
 
 `--repair` can reconcile only a proven RigSignal-owned Elasticsearch object.
 It cannot rewrite a present divergent Kibana saved object, space, or role.
-For a divergent Kibana object, delete it in Kibana and then rerun the installer
-so that its guarded create path can establish the object again.
+The installer often doesn't tell you which Kibana object differs.  If you don't
+know which one it is, delete nothing.
+
+- **Never delete a Kibana space to get past this.**  Kibana deletes everything
+  in the space with it, your own dashboards too, and that can't be undone.
+- **Don't delete a role, a data view, or a tag either.**  Other users or your
+  own dashboards may need it.
+- **Delete a dashboard that differs only if you can do without it**, and keep a
+  copy under another name first.  Then rerun the installer.  It doesn't always
+  create the dashboard again, even if it reports success.  After an `--upgrade`
+  or `--allow-downgrade` that ended with exit 4, delete nothing.
+- **In every other case** leave everything as it is and ask in an
+  [issue](https://github.com/MathewRJ/RigSignal/issues).  Issues are public:
+  leave out addresses, user names, and credentials.
