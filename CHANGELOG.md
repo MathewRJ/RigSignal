@@ -4,7 +4,7 @@ All notable changes to RigSignal will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] — unreleased (date set at the release window)
 
 #### Added
 
@@ -52,7 +52,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   see the game alone.
 - Gamescope reports its FPS once per 300 frames. Such a report counts for the time
   since the one before it, no longer for one second, and has no stutter count.
-  In a summary's average FPS every report still counts alike, however long it took.
+  A summary's average FPS goes by that time too; in its 1% low every report still
+  counts alike, however long it took.
 
 #### Fixed
 
@@ -70,11 +71,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   to one of them from scan to scan.
 - Linux: major and minor page faults are no longer swapped. Rows already stored
   stay swapped.
+- Linux: GOG games run through Heroic are found, and Epic games also where Heroic
+  runs them with umu. They no longer show up as a Steam game named only by a number;
+  the same goes for a Lutris game that RigSignal finds as one. GOG games need
+  Heroic 2.10 or newer. Tried with made-up files and processes, not with a real
+  Heroic.
 - Windows: AMD's newer FSR files for upscaling and frame generation are
   recognised. On Linux the agent mostly doesn't look into the game's own process
   for them yet.
 - MangoHud rows logged before the agent started are no longer read.
 - `rigsignal run` keeps the player's own `MANGOHUD_CONFIG`.
+- **MangoHud's log comes with its overlay hidden too.** `rigsignal run` hid it
+  in a way in which MangoHud up to 0.8.4 writes no log, so outside Gaming Mode there
+  were none. It hides it in another way now and asks for the log, in a folder of
+  RigSignal's own, `~/.local/share/rigsignal/mangohud`. The overlay's hotkey doesn't bring a hidden overlay back; use
+  `RIGSIGNAL_MANGOHUD=display`. With `frame_timing = false` no log is asked for.
+  A log grows by about 48 MB an hour at 120 FPS, by estimate. At each start of
+  a game `rigsignal run` removes the ones in that folder that haven't changed for a
+  day, and never one in another folder. Tried with MangoHud 0.8.4 and a test program, not with a game.
 - The power that charges the battery is no longer shown as drain.
 - The Steam Deck guide no longer says that disk figures follow the game to the
   SD card.

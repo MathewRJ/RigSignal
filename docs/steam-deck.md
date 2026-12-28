@@ -14,11 +14,12 @@ curl -sSfL https://mathewrj.github.io/RigSignal-Integration/install.sh | sh
 
 This installs `rigsignal-agent` and the `rigsignal` launcher to `~/.local/bin/`. The eBPF
 daemon is not part of any release since 0.3.4, and the installer does not set it up.
-MangoHud is also configured to write frame-timing CSVs automatically. Outside Gaming Mode it writes
-none while its overlay is hidden, and `rigsignal run` hides it unless you say otherwise. For frame
-figures there, use `RIGSIGNAL_MANGOHUD=display rigsignal run %command%`, which shows the overlay, and make the folder
-for the logs once: `mkdir -p ~/.local/share/MangoHud`. If the agent is already on, restart it afterwards:
-`systemctl --user restart rigsignal-agent`. More on this: [Steam setup](steam-setup.md).
+MangoHud is also configured to write frame-timing CSVs automatically. Outside Gaming Mode
+`rigsignal run %command%` has it write them with the overlay hidden, from version 0.5.0 on; to see the overlay, use
+`RIGSIGNAL_MANGOHUD=display rigsignal run %command%`. With 0.4.0 there is no log while the overlay is hidden: use
+that line there, and make the folder for the logs once, `mkdir -p ~/.local/share/MangoHud`. If the agent is
+already on, restart it afterwards: `systemctl --user restart rigsignal-agent`. `rigsignal-agent --version`
+tells which one you have. More on this: [Steam setup](steam-setup.md).
 
 Because `~/.local/` lives on the persistent home partition, **the agent survives SteamOS updates**.
 
@@ -59,18 +60,11 @@ On Steam Deck, frame timing works automatically through two sources:
 
 1. **Gamescope stats** — gamescope (the Steam Deck compositor) exposes frame timing data. RigSignal reads this when running in Gaming Mode.
 
-2. **MangoHud** — the performance overlay built into SteamOS. To enable logging, go to the Quick Access menu (the `...` button) → Performance → Performance Overlay Level 1+.
+2. **MangoHud** — the performance overlay built into SteamOS. RigSignal reads its log outside Gaming Mode. From version 0.5.0 on the launch option `rigsignal run %command%` is enough: it loads MangoHud into the game and has it write the log, without pressing F2.
 
-For the most detailed frame timing data, add to your per-game launch options in Steam:
-
-```
-MANGOHUD=1 %command%
-```
-
-`MANGOHUD=1` is required on Steam Deck — the host `mangohud` binary is ignored by the Steam Linux
-Runtime container. `MANGOHUD=1` lets pressure-vessel inject its own MangoHud layer, which writes
-CSVs correctly. The installer sets `autostart_log=1` in `~/.config/MangoHud/MangoHud.conf` so
-logging starts automatically without pressing F2.
+`rigsignal run` does that with `MANGOHUD=1`, because the Steam Linux Runtime container ignores the host's
+`mangohud` binary and brings a MangoHud of its own. If you use `MANGOHUD=1 %command%` without `rigsignal run`,
+make the folder for the logs once, `mkdir -p ~/.local/share/MangoHud`; the overlay is then shown.
 
 ## TDP and power
 

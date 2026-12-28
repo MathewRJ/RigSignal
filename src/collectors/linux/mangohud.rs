@@ -1,6 +1,7 @@
 /// MangoHud CSV frame timing collector.
 ///
-/// Watches the most recently modified CSV in ~/.local/share/MangoHud (or
+/// Watches the most recently modified CSV in ~/.local/share/rigsignal/mangohud,
+/// where `rigsignal run` has MangoHud log, and in ~/.local/share/MangoHud (or
 /// /tmp/MangoHud fallback). Reads new lines incrementally on every tick
 /// using a stored file offset. Re-checks for a newer CSV file every 5 s.
 ///
@@ -35,6 +36,8 @@ use std::time::{Instant, SystemTime};
 
 const LOG_DIR_PRIMARY: &str = ".local/share/MangoHud";
 const LOG_DIR_FALLBACK: &str = "/tmp/MangoHud";
+/// The logs that the launcher asks for. It removes old ones there.
+const LOG_DIR_OWN: &str = ".local/share/rigsignal/mangohud";
 const CHECK_INTERVAL_SECS: f64 = 5.0;
 const FRAMETIME_CUTOFF_MS: f64 = 200.0;
 const STALE_SECS: u64 = 10;
@@ -54,9 +57,15 @@ fn find_log_dir() -> PathBuf {
     }
 }
 
-fn latest_log(dir: &PathBuf) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    entries
+fn own_log_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    PathBuf::from(format!("{home}/{LOG_DIR_OWN}"))
+}
+
+fn latest_log(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter()
+        .flat_map(std::fs::read_dir)
+        .flatten()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         // Never select a special file as a MangoHud log. In particular, a
@@ -92,7 +101,7 @@ fn percentile(sorted: &[f64], pct: f64) -> f64 {
 
 pub struct MangoHudCollector {
     pub game_pid: Option<u32>,
-    log_dir: PathBuf,
+    log_dirs: Vec<PathBuf>,
     log_path: Option<PathBuf>,
     /// Identity of the files that were there when reading began, or were left
     /// for a newer one, and how far each of them is not to be read again.
@@ -111,7 +120,15 @@ pub struct MangoHudCollector {
 
 impl MangoHudCollector {
     pub fn new(game_pid: Option<u32>) -> Self {
-        Self::at_agent_start(game_pid, find_log_dir())
+        let mut collector = Self::at_agent_start(game_pid, find_log_dir());
+        collector.read_too(own_log_dir());
+        collector
+    }
+
+    /// Look for logs in this folder as well, from now on.
+    fn read_too(&mut self, log_dir: PathBuf) {
+        self.log_dirs.push(log_dir);
+        self.begin_here();
     }
 
     /// The collector as the agent starts it, beside whatever logs are there.
@@ -123,8 +140,11 @@ impl MangoHudCollector {
 
     /// Read only what is logged from now on: older rows are no reading of now.
     pub(crate) fn begin_here(&mut self) {
-        let entries = std::fs::read_dir(&self.log_dir).into_iter().flatten();
-        self.stood = entries
+        self.stood = self
+            .log_dirs
+            .iter()
+            .flat_map(std::fs::read_dir)
+            .flatten()
             .flatten()
             .filter_map(|entry| {
                 let metadata = entry.metadata().ok()?;
@@ -140,7 +160,7 @@ impl MangoHudCollector {
     pub(crate) fn with_log_dir(game_pid: Option<u32>, log_dir: PathBuf) -> Self {
         MangoHudCollector {
             game_pid,
-            log_dir,
+            log_dirs: vec![log_dir],
             log_path: None,
             stood: HashMap::new(),
             file_pos: 0,
@@ -464,7 +484,7 @@ impl Collector for MangoHudCollector {
             .is_none_or(|last| now.duration_since(last).as_secs_f64() >= CHECK_INTERVAL_SECS)
         {
             self.last_check = Some(now);
-            let latest = latest_log(&self.log_dir);
+            let latest = latest_log(&self.log_dirs);
             if latest != self.log_path {
                 // Report the old log's final tick under its own column layout.
                 let next_id = latest
@@ -615,6 +635,32 @@ mod tests {
         c.last_check = None;
         assert_eq!(rows_and_last_fps(c.collect().unwrap()), Some((2, 80)));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn newest_log_of_both_folders_is_read() {
+        let players = temp_log_dir();
+        let own = temp_log_dir();
+        std::fs::write(own.join("before.csv"), "fps,frametime\n50,20\n").unwrap();
+        let mut c = MangoHudCollector::at_agent_start(None, players.clone());
+        c.read_too(own.clone());
+        assert_eq!(rows_and_last_fps(c.collect().unwrap()), None);
+        // One game after the other, now in this folder and now in that.
+        for (dir, fps) in [(&own, 60), (&players, 70), (&own, 80)] {
+            std::thread::sleep(Duration::from_millis(20));
+            let log = format!("fps,frametime\n{fps},16\n");
+            std::fs::write(dir.join(format!("{fps}.csv")), log).unwrap();
+            c.last_check = None;
+            assert_eq!(rows_and_last_fps(c.collect().unwrap()), Some((1, fps)));
+        }
+        std::fs::remove_dir_all(players).unwrap();
+        std::fs::remove_dir_all(own).unwrap();
+    }
+
+    #[test]
+    fn launcher_logs_into_the_folder_that_is_read() {
+        let launcher = include_str!("../../../packaging/rigsignal-launcher.sh");
+        assert!(launcher.contains(&format!("_mh_dir=\"$HOME/{LOG_DIR_OWN}\"\n")));
     }
 
     #[test]
@@ -921,14 +967,14 @@ mod tests {
             .unwrap()
             .expect("the regular CSV should still be selected");
         assert_eq!(document["rigsignal"]["fps"]["current"], 60);
-        assert_eq!(latest_log(&dir), Some(log.clone()));
+        assert_eq!(latest_log(std::slice::from_ref(&dir)), Some(log.clone()));
 
         // Exercise the discovery-to-open race: selection saw a regular CSV,
         // then the path was replaced by a symlink to another regular file
         // before open. O_NOFOLLOW must reject it rather than trusting either
         // the discovery metadata or the destination file.
         let mut collector = MangoHudCollector::with_log_dir(None, dir);
-        collector.log_path = latest_log(&collector.log_dir);
+        collector.log_path = latest_log(&collector.log_dirs);
         std::fs::remove_file(&log).unwrap();
         let replacement = temp_log_dir().join("replacement.csv");
         std::fs::File::create(&replacement)

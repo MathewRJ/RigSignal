@@ -998,9 +998,17 @@ fn build_summary_doc(
     if !acc.fps_samples.is_empty() {
         let mut sorted = acc.fps_samples.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let avg_fps = (acc.fps_samples.iter().sum::<f64>() / acc.fps_samples.len() as f64 * 10.0)
-            .round()
-            / 10.0;
+        // Frames by seconds: a slow Gamescope report stands for more time than a fast one.
+        let tick_fps = acc.fps_samples.iter().sum::<f64>();
+        let ticks = acc.fps_samples.len() as f64;
+        let frames = tick_fps * interval + acc.beyond_tick_frames;
+        let seconds = ticks * interval + acc.beyond_tick_s;
+        let avg_fps = if seconds > 0.001 {
+            frames / seconds
+        } else {
+            tick_fps / ticks // no time to go by
+        };
+        let avg_fps = (avg_fps * 10.0).round() / 10.0;
         summary.insert("avg_fps".to_string(), Value::from(avg_fps));
         let n = sorted.len();
         let low_idx = (n as f64 * 0.01) as usize;
@@ -1009,8 +1017,7 @@ fn build_summary_doc(
             "low_1pct_fps".to_string(),
             Value::from(sorted[low_idx] as i64),
         );
-        let tick_frames = acc.fps_samples.iter().sum::<f64>() * interval;
-        let total_frames = (tick_frames + acc.beyond_tick_frames).round() as i64;
+        let total_frames = frames.round() as i64;
         summary.insert("total_frames".to_string(), Value::from(total_frames));
     }
 
@@ -4752,6 +4759,30 @@ mod tests {
 
         assert_eq!(summary["total_frames"], 135);
         assert_eq!(summary["fps_coverage_s"], 3);
+    }
+
+    #[test]
+    fn summary_average_fps_weighs_each_reading_by_its_time() {
+        // Two Gamescope reports of 300 frames each: 5 seconds at 60 FPS, then 2.5 at
+        // 120. That is 600 frames in 7.5 seconds. The mean of the two rates is 90.
+        let mut acc = SessionAccumulators::new();
+        for (seconds, fps) in [(5.0, 60.0), (2.5, 120.0)] {
+            acc.tick_covered_s = Some((seconds, 300.0));
+            acc.update(&[json!({"rigsignal": {"fps": {"avg_1s": fps}}})]);
+        }
+
+        let summary = build_summary_doc(
+            &session::SessionManager::new(),
+            &json!({}),
+            "test-host",
+            8,
+            &acc,
+            None,
+        );
+        let summary = &summary["rigsignal"]["summary"];
+
+        assert_eq!(summary["total_frames"], 600);
+        assert_eq!(summary["avg_fps"], 80.0);
     }
 
     #[test]
