@@ -78,8 +78,10 @@ follow `docs/RECOVERY.md` — preserve the installer output and transaction
 record, inspect the named remote object and coordinate with its owner,
 restore manually where required, then rerun the same command. `--repair`
 reconciles only a proven RigSignal-owned Elasticsearch object; it cannot
-rewrite a present divergent Kibana saved object, space, or role — delete it
-in Kibana, then rerun. Use `--repair`, `--upgrade`, or `--allow-downgrade`
+rewrite a present divergent Kibana saved object, space, or role. **Never
+delete a Kibana space to get past this:** Kibana deletes everything in it too,
+your own dashboards included. The end of `docs/RECOVERY.md` says what to do
+instead. Use `--repair`, `--upgrade`, or `--allow-downgrade`
 only for their corresponding explicit transitions.
 
 `rigsignal-git` intentionally has no guessed GitHub release mapping. Use an

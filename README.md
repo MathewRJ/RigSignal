@@ -146,7 +146,7 @@ See [`docs/install.md`](docs/install.md) for the full installation guide,
 including self-hosted Elasticsearch/Kibana setup, package managers, systemd
 service management, and troubleshooting.
 
-`rigsignal assets install --repair` can reconcile only a proven RigSignal-owned Elasticsearch object. It cannot rewrite a present divergent Kibana saved object, space, or role: delete it in Kibana and rerun the installer so its guarded create path can recreate it.
+`rigsignal assets install --repair` can reconcile only a proven RigSignal-owned Elasticsearch object. It cannot rewrite a present divergent Kibana saved object, space, or role. **Never delete a Kibana space to get past this:** Kibana deletes everything in it too, your own dashboards included. Read the end of [`docs/RECOVERY.md`](docs/RECOVERY.md) before you delete anything or rerun the installer.
 
 ---
 
