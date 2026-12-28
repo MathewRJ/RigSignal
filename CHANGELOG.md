@@ -13,9 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   it if there was only one.
 - The index templates know this field and `rigsignal.summary.fps_coverage_s`, the
   seconds that a summary's frame figures stand for. The new templates come only
-  with `rigsignal assets install`, from the release that brings them on (add
-  `--upgrade` if you installed the assets of an older version), and count only for
-  indices made after it.
+  with `rigsignal assets install`, from the release that brings them on, and count
+  only for indices made after it. If you installed the assets of an older version,
+  first read the note on 0.4.0 at the end of "Fixed".
 
 #### Changed
 
@@ -92,6 +92,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - The power that charges the battery is no longer shown as drain.
 - The Steam Deck guide no longer says that disk figures follow the game to the
   SD card.
+- "RigSignal: Software Stack": the two network panels no longer fail with "Unknown
+  column" where only Linux PCs send. They show Linux and Windows PCs, in bytes per
+  second. A reading below zero, as it comes when a counter of the network card
+  starts anew, is left out, and in the panel by game the time without a game.
+- "RigSignal: Overview": four tiles were called "lifetime" or "overall" but follow the
+  time chosen at the top. The words are gone, the figures are the same. The table of
+  PCs showed graphics memory and RAM as "16.0KB" where 16,384 MB are meant. It says
+  MB now.
+- "RigSignal: Game Performance": "Total Hours" counts parts of an hour. It showed 0.0
+  for 50 minutes.
+- "RigSignal: Engine & Diagnostics": the charts of scheduler and IRQ latency stayed
+  empty, other figures stood a thousand times too small. All are in µs now. Only of
+  use with the eBPF daemon, which no release contains.
+- If you have the dashboards of 0.4.0: don't run `rigsignal assets install --upgrade`
+  to get these or the new templates. Five dashboards differ, these four and the
+  Streaming Lab. The command can stop there after it has written the templates, and
+  then it can't be continued. How to get them is told before 0.5.0 is released.
 
 ## [0.4.0] — 2026-12-06
 
