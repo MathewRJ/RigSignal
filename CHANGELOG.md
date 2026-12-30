@@ -96,17 +96,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   column" where only Linux PCs send. They show Linux and Windows PCs, in bytes per
   second. A reading below zero, as it comes when a counter of the network card
   starts anew, is left out, and in the panel by game the time without a game.
+- "RigSignal: Software Stack": in the "Driver / Proton Compatibility Matrix", "Avg 1% Low
+  FPS" showed the average FPS. It shows the 1% low now, and the Proton version stands
+  in the same row as the figures. It says "unknown" where none was recorded, and
+  "several" where the version changed within a session.
+- Some panels counted every run of the agent as a session. "Session History" (Overview)
+  and "Per-Session Performance" (Game Performance) now show one only if a game was
+  recognised or FPS were measured in it. "Sessions Played" (Overview), "Sessions" (Game
+  Performance) and "Hardware Configurations Seen" (System Health) count it if a game was
+  recognised or frames were recorded. "Dominant Bottleneck by Session" (Game Performance)
+  counts sessions with a summary, if that has a game or FPS. So you can see fewer
+  sessions than before. One without a game's name is called "unknown game" in the two
+  tables of sessions. "Per-Session Performance" has one row per session now.
 - "RigSignal: Overview": four tiles were called "lifetime" or "overall" but follow the
   time chosen at the top. The words are gone, the figures are the same. The table of
   PCs showed graphics memory and RAM as "16.0KB" where 16,384 MB are meant. It says
   MB now.
+- "RigSignal: Overview": the tile for the FPS no longer says "(capped 120)": nothing was
+  capped.
 - "RigSignal: Game Performance": "Total Hours" counts parts of an hour. It showed 0.0
-  for 50 minutes.
+  for 50 minutes. It is called "Hours recorded" now, and so is "Total Hours Played" in
+  the Overview: both also add up runs without a game, so they can say more than was
+  played.
 - "RigSignal: Engine & Diagnostics": the charts of scheduler and IRQ latency stayed
   empty, other figures stood a thousand times too small. All are in µs now. Only of
-  use with the eBPF daemon, which no release contains.
+  use with the eBPF daemon, which no release contains. The "Avg" in "Runqueue Latency
+  Avg vs Max" and "Thread Scheduler Summary", which come from the same daemon, was the
+  highest average. It is the average now.
 - If you have the dashboards of 0.4.0: don't run `rigsignal assets install --upgrade`
-  to get these or the new templates. Five dashboards differ, these four and the
+  to get these or the new templates. Six dashboards differ, these five and the
   Streaming Lab. The command can stop there after it has written the templates, and
   then it can't be continued. How to get them is told before 0.5.0 is released.
 
