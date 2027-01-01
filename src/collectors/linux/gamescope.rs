@@ -495,7 +495,9 @@ impl Collector for FrameCollector {
             if std::mem::take(&mut self.mango_rested) {
                 self.mango.begin_here();
             }
-            self.mango.collect()
+            let reading = self.mango.collect();
+            self.covered_s = self.mango.covered_s();
+            reading
         }
     }
 }
@@ -964,6 +966,19 @@ mod tests {
             document["rigsignal"]["session"]["capture_source"],
             "mangohud"
         );
+    }
+
+    #[test]
+    fn frames_and_time_of_mangohud_are_handed_on() {
+        let log_dir = temp_run_dir();
+        let log = b"fps,frametime,elapsed\n100,10,10000000\n100,10,20000000\n33,30,50000000\n";
+        std::fs::write(log_dir.join("mangohud.csv"), log).unwrap();
+        let mut collector = FrameCollector::with_runtime_dir(None, temp_run_dir());
+        collector.mango = MangoHudCollector::with_log_dir(None, log_dir);
+        let document = collector.collect().unwrap().unwrap();
+        assert_eq!(document["rigsignal"]["fps"]["avg_1s"], 50.0);
+        assert_eq!(collector.covered_s(), Some((0.04, 2.0)));
+        assert_eq!(collector.covered_s(), None);
     }
 
     #[test]
