@@ -18,6 +18,8 @@ pub trait Collector: Send + 'static {
     }
 }
 
+pub(crate) mod frame_clock;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 

@@ -11,7 +11,8 @@
 ///
 /// Output fields (rigsignal.fps.*):
 ///   current            i64  — fps of last frame in window (int(fps_values[-1]))
-///   avg_1s             f64  — mean fps over interval, 1 dp
+///   avg_1s             f64  — frames divided by their own time, 1 dp; the mean of
+///                             the rows' fps if they can't be told to be single frames
 ///   low_1pct           i64  — 1% low fps (sorted bottom percentile)
 ///   low_01pct          i64  — 0.1% low fps
 ///   frametime_ms       f64  — mean frametime in ms, 3 dp (when ft data available)
@@ -19,11 +20,13 @@
 ///   stutter_count      i64  — eligible samples over twice their unfiltered tick mean
 ///
 /// The following per-tick observations use finite, positive logged frametimes
-/// from rows with finite FPS >= 1. They cannot account for stalls with no row.
+/// from rows with finite FPS >= 1, and freezes: frames over 1000 ms that fit the log's
+/// clock. No other figure has those. They cannot account for stalls with no row.
 ///   frametime_sample_count        i64 — eligible samples; absent when none
 ///   frametime_cutoff_ms           f64 — threshold used for this tick
 ///   frametime_over_cutoff_count    i64 — eligible samples strictly above 200 ms
 ///   frametime_over_cutoff_max_ms   f64 — largest such sample; absent when none
+use crate::collectors::frame_clock::{FrameClock, FrameRow, FRAMETIME_CUTOFF_MS, FREEZE_MS};
 use crate::collectors::Collector;
 use anyhow::Result;
 use serde_json::Value;
@@ -39,7 +42,6 @@ const LOG_DIR_FALLBACK: &str = "/tmp/MangoHud";
 /// The logs that the launcher asks for. It removes old ones there.
 const LOG_DIR_OWN: &str = ".local/share/rigsignal/mangohud";
 const CHECK_INTERVAL_SECS: f64 = 5.0;
-const FRAMETIME_CUTOFF_MS: f64 = 200.0;
 const STALE_SECS: u64 = 10;
 
 // ── Log file discovery ────────────────────────────────────────────────────────
@@ -97,6 +99,11 @@ fn percentile(sorted: &[f64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// The number in this column of a row, if there is one.
+fn number(row: &[String], col: Option<usize>) -> Option<f64> {
+    row.get(col?)?.parse().ok()
+}
+
 // ── Collector ─────────────────────────────────────────────────────────────────
 
 pub struct MangoHudCollector {
@@ -110,6 +117,9 @@ pub struct MangoHudCollector {
     tail: Vec<u8>,
     fps_col: Option<usize>,
     ft_col: Option<usize>,
+    elapsed_col: Option<usize>,
+    clock: FrameClock,
+    covered_s: Option<(f64, f64)>,
     header_done: bool,
     last_check: Option<Instant>,
     file_id: Option<(u64, u64)>,
@@ -167,6 +177,9 @@ impl MangoHudCollector {
             tail: Vec::new(),
             fps_col: None,
             ft_col: None,
+            elapsed_col: None,
+            clock: FrameClock::default(),
+            covered_s: None,
             header_done: false,
             last_check: None,
             file_id: None,
@@ -187,6 +200,8 @@ impl MangoHudCollector {
         self.tail.clear();
         self.fps_col = None;
         self.ft_col = None;
+        self.elapsed_col = None;
+        self.clock = FrameClock::default();
         self.header_done = false;
         self.last_growth = Instant::now();
         self.skip_flushed_suffix = false;
@@ -334,6 +349,7 @@ impl MangoHudCollector {
                     let header: Vec<String> = row.iter().map(|s| s.to_lowercase()).collect();
                     self.fps_col = header.iter().position(|s| s == "fps");
                     self.ft_col = header.iter().position(|s| s == "frametime");
+                    self.elapsed_col = header.iter().position(|s| s == "elapsed");
                     self.header_done = true;
                 }
                 continue; // skip all preamble lines including the header row
@@ -355,13 +371,29 @@ impl MangoHudCollector {
             return Ok(None);
         }
 
+        let frames: Vec<FrameRow> = rows
+            .iter()
+            .map(|row| FrameRow {
+                frametime_ms: number(row, self.ft_col).unwrap_or(f64::NAN),
+                // MangoHud writes nanoseconds.
+                clock_ms: number(row, self.elapsed_col).map_or(f64::NAN, |ns| ns / 1e6),
+                stream: Some(String::new()), // a log holds one
+            })
+            .collect();
+        let look = self.clock.look(&frames);
+        self.covered_s = look.covered_s;
+
         let mut fps_values: Vec<f64> = Vec::new();
         let mut ft_values: Vec<f64> = Vec::new();
         let mut eligible_times = Vec::new();
         let mut over_cutoff_count = 0_i64;
         let mut over_cutoff_max = 0.0_f64;
 
-        for row in &rows {
+        for (row, frame) in rows.iter().zip(&frames).skip(look.first) {
+            // Over one second it is a freeze or no frame, whatever FPS the row tells.
+            if frame.frametime_ms.is_finite() && frame.frametime_ms > FREEZE_MS {
+                continue;
+            }
             let fps_v = match row.get(fps_col).and_then(|s| s.parse::<f64>().ok()) {
                 Some(v) => v,
                 None => continue,
@@ -372,13 +404,7 @@ impl MangoHudCollector {
             }
             fps_values.push(fps_v);
 
-            let Some(ft_v) = self
-                .ft_col
-                .and_then(|col| row.get(col))
-                .and_then(|s| s.parse::<f64>().ok())
-            else {
-                continue;
-            };
+            let ft_v = frame.frametime_ms;
             if !ft_v.is_finite() || ft_v <= 0.0 {
                 continue;
             }
@@ -396,34 +422,39 @@ impl MangoHudCollector {
             }
         }
 
-        if fps_values.is_empty() {
+        if fps_values.is_empty() && look.freezes.is_empty() {
             return Ok(None);
         }
 
-        let avg_fps =
-            (fps_values.iter().sum::<f64>() / fps_values.len() as f64 * 10.0).round() / 10.0;
-        let current_fps = *fps_values.last().unwrap() as i64;
-
-        let mut fps_sorted = fps_values.clone();
-        fps_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let low_1pct = percentile(&fps_sorted, 1.0) as i64;
-        let low_01pct = percentile(&fps_sorted, 0.1) as i64;
-
         let mut fps_map = serde_json::Map::new();
-        fps_map.insert("current".to_string(), Value::from(current_fps));
-        fps_map.insert("avg_1s".to_string(), Value::from(avg_fps));
-        fps_map.insert("low_1pct".to_string(), Value::from(low_1pct));
-        fps_map.insert("low_01pct".to_string(), Value::from(low_01pct));
+        if let Some(&last) = fps_values.last() {
+            let avg_fps = look.average().unwrap_or_else(|| {
+                (fps_values.iter().sum::<f64>() / fps_values.len() as f64 * 10.0).round() / 10.0
+            });
+            let current_fps = last as i64;
 
-        if !eligible_times.is_empty() {
+            let mut fps_sorted = fps_values.clone();
+            fps_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let low_1pct = percentile(&fps_sorted, 1.0) as i64;
+            let low_01pct = percentile(&fps_sorted, 0.1) as i64;
+
+            fps_map.insert("current".to_string(), Value::from(current_fps));
+            fps_map.insert("avg_1s".to_string(), Value::from(avg_fps));
+            fps_map.insert("low_1pct".to_string(), Value::from(low_1pct));
+            fps_map.insert("low_01pct".to_string(), Value::from(low_01pct));
+        }
+
+        let sample_count = eligible_times.len() + look.freezes.len();
+        for &freeze in &look.freezes {
+            over_cutoff_count += 1;
+            over_cutoff_max = over_cutoff_max.max(freeze);
+        }
+        if sample_count > 0 {
             fps_map.insert(
                 "frametime_cutoff_ms".into(),
                 Value::from(FRAMETIME_CUTOFF_MS),
             );
-            fps_map.insert(
-                "frametime_sample_count".into(),
-                Value::from(eligible_times.len()),
-            );
+            fps_map.insert("frametime_sample_count".into(), Value::from(sample_count));
             fps_map.insert(
                 "frametime_over_cutoff_count".into(),
                 Value::from(over_cutoff_count),
@@ -448,16 +479,12 @@ impl MangoHudCollector {
         let stutter_count = if eligible_times.is_empty() {
             0
         } else {
-            let sum = eligible_times.iter().sum::<f64>();
-            let n = eligible_times.len() as f64;
-            let mean = if sum.is_finite() {
-                sum / n
-            } else {
-                eligible_times.iter().map(|ft| ft / n).sum()
-            };
+            let mean = eligible_times.iter().sum::<f64>() / eligible_times.len() as f64;
             eligible_times.iter().filter(|&&ft| ft > 2.0 * mean).count()
         };
-        fps_map.insert("stutter_count".to_string(), Value::from(stutter_count));
+        if !fps_values.is_empty() {
+            fps_map.insert("stutter_count".to_string(), Value::from(stutter_count));
+        }
 
         Ok(Some(serde_json::json!({
             "rigsignal": {
@@ -475,6 +502,10 @@ impl Collector for MangoHudCollector {
 
     fn set_game_pid(&mut self, pid: Option<u32>) {
         self.game_pid = pid;
+    }
+
+    fn covered_s(&mut self) -> Option<(f64, f64)> {
+        self.covered_s.take()
     }
 
     fn collect(&mut self) -> Result<Option<Value>> {
@@ -913,12 +944,12 @@ mod tests {
             c.collect().unwrap().unwrap()["rigsignal"]["fps"]["stutter_count"],
             0
         );
-        // A finite mean may still have an overflowing intermediate sum.
-        log.write_all(b"60,1e308\n60,1e308\n60,1\n60,1\n60,1\n60,1\n")
+        // A time over one second is no stutter, and doesn't hide one in the mean.
+        log.write_all(b"60,1e308\n60,1e308\n60,1\n60,1\n60,1\n60,9\n")
             .unwrap();
         assert_eq!(
             c.collect().unwrap().unwrap()["rigsignal"]["fps"]["stutter_count"],
-            2
+            1
         );
         // A steady low FPS is slow but has no spikes relative to this tick.
         log.write_all(b"4,250\n4,250\n4,250\n4,250\n").unwrap();
@@ -988,5 +1019,371 @@ mod tests {
             .recv_timeout(Duration::from_millis(500))
             .expect("a selected CSV replaced by a symlink must not be followed")
             .is_empty());
+    }
+
+    /// What a look tells: the average, the stutters, the 1% low, the samples, those
+    /// over 0.2 s and the longest of them. Then the ms and frames handed on.
+    type Told = ([Option<f64>; 6], Option<(f64, f64)>);
+
+    const FIGURES: [&str; 6] = [
+        "avg_1s",
+        "stutter_count",
+        "low_1pct",
+        "frametime_sample_count",
+        "frametime_over_cutoff_count",
+        "frametime_over_cutoff_max_ms",
+    ];
+
+    const COLUMNS: &str = "fps,frametime,elapsed\n";
+
+    /// A game with its log and the reader of it.
+    struct Game {
+        log: File,
+        clock_ms: f64,
+        reader: MangoHudCollector,
+    }
+
+    impl Game {
+        fn with_header(header: &str) -> Self {
+            let dir = temp_log_dir();
+            let mut log = File::create(dir.join("game.csv")).unwrap();
+            log.write_all(header.as_bytes()).unwrap();
+            Game {
+                log,
+                clock_ms: 0.0,
+                reader: MangoHudCollector::with_log_dir(None, dir),
+            }
+        }
+
+        /// A game whose first row was read and has set the clock to 5000 ms.
+        fn running() -> Self {
+            let mut game = Self::with_header(COLUMNS);
+            game.write(&[(1, 10.0, 5000.0)]);
+            // Nothing but that row: read as before, so that no second goes blank.
+            assert_eq!(game.short_look(), (Some(100.0), Some(0.0), None, None));
+            game
+        }
+
+        /// So many rows of this frame time, each such a step of the clock after the last.
+        fn write(&mut self, runs: &[(usize, f64, f64)]) {
+            let mut text = String::new();
+            for &(count, frametime, step) in runs {
+                for _ in 0..count {
+                    self.clock_ms += step;
+                    let elapsed = (self.clock_ms * 1e6).round();
+                    text += &format!("{},{frametime},{elapsed}\n", 1000.0 / frametime);
+                }
+            }
+            self.log.write_all(text.as_bytes()).unwrap();
+        }
+
+        fn look(&mut self) -> Told {
+            let reading = self.reader.collect().unwrap().expect("a reading");
+            let told = FIGURES.map(|name| reading["rigsignal"]["fps"][name].as_f64());
+            let covered = self.reader.covered_s();
+            let ms = |seconds: f64| (seconds * 10_000.0).round() / 10.0;
+            (told, covered.map(|(s, frames)| (ms(s), frames)))
+        }
+
+        /// The average, the frames over 0.2 s, the longest, the ms and frames.
+        fn short_look(&mut self) -> ShortTold {
+            let ([average, _, _, _, over, longest], covered) = self.look();
+            (average, over, longest, covered)
+        }
+    }
+
+    type ShortTold = (Option<f64>, Option<f64>, Option<f64>, Option<(f64, f64)>);
+
+    fn one_look(runs: &[(usize, f64, f64)]) -> Told {
+        let mut game = Game::running();
+        game.write(runs);
+        game.look()
+    }
+
+    fn one_short_look(runs: &[(usize, f64, f64)]) -> ShortTold {
+        let mut game = Game::running();
+        game.write(runs);
+        game.short_look()
+    }
+
+    /// The first look at a log whose clock stands so before its first row.
+    fn first_look(clock_ms: f64, runs: &[(usize, f64, f64)]) -> ShortTold {
+        let mut game = Game::with_header(COLUMNS);
+        game.clock_ms = clock_ms;
+        game.write(runs);
+        game.short_look()
+    }
+
+    #[test]
+    fn l1_uneven_second() {
+        let (told, covered) = one_look(&[(9, 12.0, 12.0), (1, 60.0, 60.0)]);
+        let right = [59.5, 1.0, 16.0, 10.0, 0.0].map(Some);
+        assert_eq!((&told[..5], told[5]), (&right[..], None));
+        assert_eq!(covered, Some((168.0, 10.0)));
+    }
+
+    #[test]
+    fn l2_10_and_30_ms_in_turn() {
+        let (short, long) = ((1, 10.0, 10.0), (1, 30.0, 30.0));
+        let (told, covered) = one_look(&[short, long, short, long]);
+        let right = [50.0, 0.0, 33.0, 4.0, 0.0].map(Some);
+        assert_eq!((&told[..5], told[5]), (&right[..], None));
+        assert_eq!(covered, Some((80.0, 4.0)));
+    }
+
+    #[test]
+    fn l3_freeze_of_1500_ms() {
+        let (told, covered) = one_look(&[(50, 10.0, 10.0), (1, 1500.0, 1500.0)]);
+        assert_eq!(told, [100.0, 0.0, 100.0, 51.0, 1.0, 1500.0].map(Some));
+        assert_eq!(covered, Some((500.0, 50.0)));
+    }
+
+    #[test]
+    fn l4_frame_of_900_ms_is_play() {
+        let (told, covered) = one_look(&[(10, 10.0, 10.0), (1, 900.0, 900.0)]);
+        assert_eq!(told, [11.0, 1.0, 1.0, 11.0, 1.0, 900.0].map(Some));
+        assert_eq!(covered, Some((1000.0, 11.0)));
+    }
+
+    #[test]
+    fn l5_exactly_one_second_is_play() {
+        let (told, covered) = one_look(&[(10, 10.0, 10.0), (1, 1000.0, 1000.0)]);
+        assert_eq!(told, [10.0, 1.0, 1.0, 11.0, 1.0, 1000.0].map(Some));
+        assert_eq!(covered, Some((1100.0, 11.0)));
+    }
+
+    #[test]
+    fn l6_just_over_one_second_is_a_freeze() {
+        let (told, covered) = one_look(&[(10, 10.0, 10.0), (1, 1000.5, 1000.5)]);
+        assert_eq!(told, [100.0, 0.0, 100.0, 11.0, 1.0, 1000.5].map(Some));
+        assert_eq!(covered, Some((100.0, 10.0)));
+    }
+
+    #[test]
+    fn l7_exactly_200_ms_is_not_over_200() {
+        let (told, covered) = one_look(&[(4, 200.0, 200.0), (1, 201.0, 201.0)]);
+        assert_eq!(told, [5.0, 0.0, 4.0, 5.0, 1.0, 201.0].map(Some));
+        assert_eq!(covered, Some((1001.0, 5.0)));
+    }
+
+    #[test]
+    fn l8_look_with_nothing_but_a_freeze() {
+        let (told, covered) = one_look(&[(1, 5000.0, 5000.0)]);
+        let right = [None, None, None, Some(1.0), Some(1.0), Some(5000.0)];
+        assert_eq!(told, right);
+        assert_eq!(covered, Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn l9_stutter_beside_a_freeze() {
+        let runs = [(9, 10.0, 10.0), (1, 50.0, 50.0), (1, 1500.0, 1500.0)];
+        let (told, covered) = one_look(&runs);
+        assert_eq!(told, [71.4, 1.0, 20.0, 11.0, 1.0, 1500.0].map(Some));
+        assert_eq!(covered, Some((140.0, 10.0)));
+    }
+
+    #[test]
+    fn f1_log_without_frame_times_is_read_as_before() {
+        let mut game = Game::with_header("fps\n60\n30\n");
+        assert_eq!(game.short_look(), (Some(45.0), None, None, None));
+    }
+
+    #[test]
+    fn f2_log_without_a_clock_is_read_as_before() {
+        let mut game = Game::with_header("fps,frametime\n");
+        game.write(&[(1, 10.0, 10.0), (1, 30.0, 30.0)]);
+        assert_eq!(game.short_look(), (Some(66.7), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn f3_log_with_a_row_each_100_ms() {
+        let look = one_short_look(&[(5, 10.0, 100.0), (5, 50.0, 100.0)]);
+        assert_eq!(look, (Some(60.0), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn f4_old_log_of_an_hour() {
+        let look = first_look(0.0, &[(180_000, 20.0, 20.0)]);
+        assert_eq!(look, (Some(50.0), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn f6_one_short_row_after_100_ms() {
+        let look = one_short_look(&[(1, 2.5, 100.0)]);
+        assert_eq!(look, (Some(400.0), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn t1_steady_30_fps() {
+        let look = one_short_look(&[(31, 100.0 / 3.0, 100.0 / 3.0)]);
+        assert_eq!(look, (Some(30.0), Some(0.0), None, Some((1033.3, 31.0))));
+    }
+
+    #[test]
+    fn t2_400_fps() {
+        let look = one_short_look(&[(400, 2.5, 2.5)]);
+        let covered = Some((1000.0, 400.0));
+        assert_eq!(look, (Some(400.0), Some(0.0), None, covered));
+    }
+
+    #[test]
+    fn t3_freeze_over_several_looks() {
+        let mut game = Game::running();
+        for _ in 0..3 {
+            assert!(game.reader.collect().unwrap().is_none());
+        }
+        game.write(&[(1, 3500.0, 3500.0), (10, 10.0, 10.0)]);
+        let right = (Some(100.0), Some(1.0), Some(3500.0), Some((100.0, 10.0)));
+        assert_eq!(game.short_look(), right);
+    }
+
+    #[test]
+    fn t4_first_row_of_a_log_only_sets_the_clock() {
+        let frame = 50.0 / 3.0;
+        let look = first_look(3.0 - frame, &[(61, frame, frame)]);
+        assert_eq!(look, (Some(60.0), Some(0.0), None, Some((1000.0, 60.0))));
+    }
+
+    #[test]
+    fn t5_writer_that_is_3_ms_late() {
+        let look = one_short_look(&[(1, 10.0, 13.0)]);
+        assert_eq!(look, (Some(100.0), Some(0.0), None, Some((10.0, 1.0))));
+    }
+
+    #[test]
+    fn t6_impossible_first_row_does_no_harm() {
+        let look = first_look(0.0, &[(1, 500_000_000.0, 1.0), (50, 10.0, 10.0)]);
+        assert_eq!(look, (Some(100.0), Some(0.0), None, Some((500.0, 50.0))));
+    }
+
+    #[test]
+    fn z1_freeze_after_missing_rows_counts() {
+        let runs = [(1, 10.0, 100.0), (49, 10.0, 10.0), (1, 3500.0, 3500.0)];
+        let look = one_short_look(&runs);
+        assert_eq!(look, (Some(100.0), Some(1.0), Some(3500.0), None));
+    }
+
+    #[test]
+    fn freeze_right_after_missing_rows_counts() {
+        // Nine rows of 10 ms are missing between the last frame and the freeze.
+        let look = one_short_look(&[(50, 10.0, 10.0), (1, 3500.0, 3590.0)]);
+        assert_eq!(look, (Some(100.0), Some(1.0), Some(3500.0), None));
+    }
+
+    #[test]
+    fn z2_long_row_that_does_not_fit_the_clock_is_no_freeze() {
+        let look = one_short_look(&[(50, 10.0, 10.0), (1, 3500.0, 100.0)]);
+        assert_eq!(look, (Some(100.0), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn n1_freeze_does_not_widen_the_room() {
+        let runs = [(1, 1500.0, 1500.0), (1, 10.0, 20.0), (1, 20.0, 20.0)];
+        let look = one_short_look(&runs);
+        assert_eq!(look, (Some(75.0), Some(1.0), Some(1500.0), None));
+    }
+
+    #[test]
+    fn n2_missing_row_without_a_freeze() {
+        let look = one_short_look(&[(1, 10.0, 20.0), (1, 20.0, 20.0)]);
+        assert_eq!(look, (Some(75.0), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn n3_equal_sums_of_unequal_rows() {
+        let half = [(2, 140.0, 100.0), (1, 20.0, 100.0), (2, 100.0, 100.0)];
+        let look = one_short_look(&[half, half].concat());
+        assert_eq!(look, (Some(16.9), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn n4_known_limit_one_very_short_frame_missing_is_not_noticed() {
+        // 375.0 would be right.
+        let look = one_short_look(&[(1, 2.0, 4.0), (1, 4.0, 4.0)]);
+        assert_eq!(look, (Some(333.3), Some(0.0), None, Some((6.0, 2.0))));
+    }
+
+    #[test]
+    fn n5_long_row_that_says_1_fps_is_in_no_figure() {
+        let rows = "100,10\n".repeat(10);
+        let mut game = Game::with_header(&format!("fps,frametime\n{rows}1,1500\n"));
+        assert_eq!(game.short_look(), (Some(100.0), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn n6_first_look_of_exactly_ten_seconds() {
+        let look = first_look(0.0, &[(1, 10.0, 10.0), (500, 20.0, 20.0)]);
+        let covered = Some((10_000.0, 500.0));
+        assert_eq!(look, (Some(50.0), Some(0.0), None, covered));
+    }
+
+    #[test]
+    fn n7_missing_rows_spoil_only_their_own_look() {
+        let mut game = Game::running();
+        game.write(&[(1, 10.0, 110.0), (9, 10.0, 10.0), (1, 40.0, 40.0)]);
+        assert_eq!(game.short_look(), (Some(93.2), Some(0.0), None, None));
+        game.write(&[(9, 10.0, 10.0), (1, 40.0, 40.0)]);
+        let right = (Some(76.9), Some(0.0), None, Some((130.0, 10.0)));
+        assert_eq!(game.short_look(), right);
+    }
+
+    #[test]
+    fn n8_clock_that_is_no_number() {
+        let right = (Some(76.9), Some(0.0), None, Some((130.0, 10.0)));
+        // In the middle of a look, whose next row sets the clock.
+        let mut game = Game::running();
+        game.write(&[(5, 10.0, 10.0)]);
+        game.log.write_all(b"100,10,?\n").unwrap();
+        game.write(&[(4, 10.0, 10.0), (1, 40.0, 40.0)]);
+        assert_eq!(game.short_look(), (Some(93.2), Some(0.0), None, None));
+        game.write(&[(9, 10.0, 10.0), (1, 40.0, 40.0)]);
+        assert_eq!(game.short_look(), right);
+
+        // At the end of a look: the first row of the next one sets it.
+        game.write(&[(9, 10.0, 10.0), (1, 40.0, 40.0)]);
+        game.log.write_all(b"100,10,?\n").unwrap();
+        assert_eq!(game.short_look(), (Some(93.2), Some(0.0), None, None));
+        game.write(&[(10, 10.0, 10.0), (1, 40.0, 40.0)]);
+        assert_eq!(game.short_look(), right);
+    }
+
+    #[test]
+    fn n9_each_log_has_its_own_clock() {
+        let mut game = Game::running();
+        game.write(&[(9, 10.0, 10.0), (1, 40.0, 40.0)]);
+        let now = SystemTime::now();
+        let before = now - Duration::from_secs(60);
+        game.log.set_modified(before).unwrap();
+        let newer = game.reader.log_dirs[0].join("newer.csv");
+        game.log = File::create(newer).unwrap();
+        game.log.write_all(COLUMNS.as_bytes()).unwrap();
+        game.clock_ms = 0.0;
+        game.write(&[(5, 10.0, 10.0), (1, 60.0, 60.0)]);
+        game.log.set_modified(now).unwrap();
+        game.reader.last_check = None;
+        let old_log = (Some(76.9), Some(0.0), None, Some((130.0, 10.0)));
+        assert_eq!(game.short_look(), old_log);
+        let new_log = (Some(50.0), Some(0.0), None, Some((100.0, 5.0)));
+        assert_eq!(game.short_look(), new_log);
+    }
+
+    #[test]
+    fn long_first_look_that_begins_with_an_unreadable_row() {
+        // 11.4 seconds, of which the rows after the first span only 1.5.
+        let mut game = Game::with_header("fps,frametime,elapsed\n100,?,0\n");
+        game.write(&[(1, 10.0, 9900.0), (1, 1500.0, 1500.0)]);
+        assert_eq!(game.short_look(), (Some(100.0), Some(0.0), None, None));
+    }
+
+    #[test]
+    fn look_after_an_unreadable_clock_is_not_a_first_look() {
+        let mut game = Game::running();
+        game.write(&[(9, 10.0, 10.0)]);
+        game.log.write_all(b"100,10,?\n").unwrap();
+        assert_eq!(game.short_look(), (Some(100.0), Some(0.0), None, None));
+        game.write(&[(1, 10.0, 10.0), (1, 12000.0, 12000.0)]);
+        game.write(&[(10, 10.0, 10.0)]);
+        let right = (Some(100.0), Some(1.0), Some(12000.0), Some((100.0, 10.0)));
+        assert_eq!(game.short_look(), right);
     }
 }

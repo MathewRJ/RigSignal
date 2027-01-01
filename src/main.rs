@@ -4785,6 +4785,91 @@ mod tests {
         assert_eq!(summary["avg_fps"], 80.0);
     }
 
+    /// A reading of a frame log: its FPS, if any, and its frames over 0.2 s in ms.
+    fn log_reading(fps: Option<f64>, long_ms: &[f64]) -> Value {
+        let mut reading = json!({"frametime_over_cutoff_count": long_ms.len()});
+        if let Some(fps) = fps {
+            reading["avg_1s"] = json!(fps);
+        }
+        if let Some(longest) = long_ms.last() {
+            reading["frametime_over_cutoff_max_ms"] = json!(longest);
+        }
+        reading
+    }
+
+    /// A reading with the seconds and frames it stands for.
+    type EveningReading = (Value, Option<(f64, f64)>);
+
+    /// The summary of such readings: the average, the frames, the seconds, those over
+    /// 0.2 s, the longest.
+    fn evening(readings: &[EveningReading]) -> [Option<f64>; 5] {
+        let mut acc = SessionAccumulators::new();
+        for (fps, covered) in readings {
+            acc.tick_covered_s = *covered;
+            acc.update(&[json!({"rigsignal": {"fps": fps}})]);
+        }
+        let session = session::SessionManager::new();
+        let doc = build_summary_doc(&session, &json!({}), "test-host", 10, &acc, None);
+        let fields = [
+            "avg_fps",
+            "total_frames",
+            "fps_coverage_s",
+            "frametime_over_cutoff_count",
+            "frametime_over_cutoff_max_ms",
+        ];
+        fields.map(|name| doc["rigsignal"]["summary"][name].as_f64())
+    }
+
+    #[test]
+    fn e1_second_cut_by_a_long_frame() {
+        let summary = evening(&[
+            (log_reading(Some(100.0), &[]), Some((0.1, 10.0))),
+            (log_reading(Some(50.6), &[900.0]), Some((1.8, 91.0))),
+        ]);
+        assert_eq!(summary, [53.2, 101.0, 2.0, 1.0, 900.0].map(Some));
+    }
+
+    #[test]
+    fn e2_hour_at_60_fps_with_a_freeze() {
+        let second = (log_reading(Some(60.0), &[]), Some((1.0, 60.0)));
+        let mut readings = vec![second; 3598];
+        readings.push((log_reading(None, &[2000.0]), Some((0.0, 0.0))));
+        let right = [60.0, 215_880.0, 3598.0, 1.0, 2000.0].map(Some);
+        assert_eq!(evening(&readings), right);
+    }
+
+    #[test]
+    fn e3_nothing_but_one_freeze() {
+        let summary = evening(&[(log_reading(None, &[5000.0]), Some((0.0, 0.0)))]);
+        let right = [None, None, Some(0.0), Some(1.0), Some(5000.0)];
+        assert_eq!(summary, right);
+    }
+
+    #[test]
+    fn e4_reading_of_one_second_beside_one_by_frames_and_time() {
+        let mut readings = vec![
+            (json!({"avg_1s": 45.0}), None),
+            (log_reading(Some(100.0), &[]), Some((1.0, 100.0))),
+        ];
+        let right = [Some(72.5), Some(145.0), Some(2.0), Some(0.0), None];
+        assert_eq!(evening(&readings), right);
+        // By hand: 45 + 100 + 11 = 156 frames in 1 + 1 + 0.6 = 2.6 s are 60.0 FPS. The
+        // mean of the three readings would be 54.4. The seconds are told as 3.
+        readings.push((log_reading(Some(18.3), &[]), Some((0.6, 11.0))));
+        let right = [Some(60.0), Some(156.0), Some(3.0), Some(0.0), None];
+        assert_eq!(evening(&readings), right);
+    }
+
+    #[test]
+    fn e5_gamescope_has_no_freeze_figures() {
+        let summary = evening(&[
+            (json!({"avg_1s": 60.0}), Some((5.0, 300.0))),
+            (json!({"avg_1s": 120.0}), Some((2.5, 300.0))),
+        ]);
+        let right = [Some(80.0), Some(600.0), Some(8.0), None, None];
+        assert_eq!(summary, right);
+    }
+
     #[test]
     fn summary_fps_coverage_matches_duration_with_full_coverage() {
         let mut acc = SessionAccumulators::new();

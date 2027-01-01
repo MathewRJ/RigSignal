@@ -110,13 +110,13 @@ in seconds.
 |-------|------|-------------|
 | `rigsignal.summary.ended` | boolean | `true` on session-end document. Always present on the summary doc. |
 | `rigsignal.summary.duration_s` | long | Total session duration in seconds. Always present. On Linux the session of a Steam game lasts until no process with the game's app id is left, or until the agent tells another game (see below): a helper program left over after the game keeps it open, and a game that restarts itself, or is started again within one scan or beside such a helper, stays one session. It counts from the scan that finds the game; in a run of the agent without any game, from the agent's start. Through agent 0.4.0 it counted from the start of the agent or the end of the game before, so the idle time before a game was in it. (Not `duration_secs` — corrected from a prior version of this doc.) |
-| `rigsignal.summary.fps_coverage_s` | long | Seconds of the session that the frame readings stand for; the coverage denominator for `total_frames`. A MangoHud or PresentMon tick counts as one second, and a Gamescope report for the time since the report before it (see the frame stream). Always present: `0` when no FPS samples were captured, otherwise at least `1`. |
+| `rigsignal.summary.fps_coverage_s` | long | Seconds of the session that the frame readings stand for; the coverage denominator for `total_frames`. A MangoHud or PresentMon tick counts for the time its frames took, without freezes, or as one second if it is read the old way. A Gamescope report counts for the time since the report before it (see the frame stream). Through agent 0.4.0 every tick counted as one second. Always present: `0` when no FPS samples were captured, otherwise at least `1`. |
 | `rigsignal.summary.stutter_count` | long | Sum of the per-tick stutter counts. Absent when no tick supplied a count (always with Gamescope, and in a session without frame ticks), and when the frames came from both MangoHud and Gamescope. The definition of a MangoHud stutter changes with the agent version as described under the frame stream. |
-| `rigsignal.summary.frametime_over_cutoff_count` | long | Sum of the MangoHud ticks’ over-cutoff sample counts. Zero means at least one tick supplied a count and every supplied count was zero. Absent when the session supplied no counts. |
-| `rigsignal.summary.frametime_over_cutoff_max_ms` | double | Largest reported over-cutoff sample in milliseconds across all measured MangoHud ticks. Present only when a tick supplied a maximum. |
-| `rigsignal.summary.avg_fps` | float | Average FPS over the session: its frames divided by the seconds that the frame readings stand for, so a slow Gamescope report counts for longer than a fast one. Through agent 0.4.0 every reading counted alike. Present only when `fps_coverage_s > 0`. (Not `fps_avg` — corrected from a prior version of this doc.) |
+| `rigsignal.summary.frametime_over_cutoff_count` | long | Number of frames over 0.2 seconds, freezes too: the sum of the MangoHud and PresentMon ticks’ counts. Zero means at least one tick supplied a count and every supplied count was zero. Absent when the session supplied no counts. |
+| `rigsignal.summary.frametime_over_cutoff_max_ms` | double | The longest frame over 0.2 seconds, in milliseconds, across all MangoHud and PresentMon ticks. Present only when a tick supplied a maximum. |
+| `rigsignal.summary.avg_fps` | float | Average FPS over the session: its frames divided by the seconds that the frame readings stand for, so a slow Gamescope report counts for longer than a fast one. A frame over one second is in neither with MangoHud and PresentMon. Through agent 0.4.0 every reading counted alike, so older sessions can't be compared fairly. Present only when `fps_coverage_s > 0`. (Not `fps_avg` — corrected from a prior version of this doc.) |
 | `rigsignal.summary.low_1pct_fps` | long | 1% low FPS over session. With Gamescope it is the low of averages over 300 frames each, which hides single slow frames. Present only when `fps_coverage_s > 0`. (Not `fps_1pct_low` — corrected from a prior version of this doc.) |
-| `rigsignal.summary.total_frames` | long | Frames in the seconds that `fps_coverage_s` counts: the `avg_1s` of each MangoHud or PresentMon tick, and each Gamescope report’s FPS times its seconds; not session duration × average FPS. Present only when `fps_coverage_s > 0`. |
+| `rigsignal.summary.total_frames` | long | Frames in the seconds that `fps_coverage_s` counts: the frames of each MangoHud or PresentMon tick without freezes (its `avg_1s` if it is read the old way), and each Gamescope report’s FPS times its seconds; not session duration × average FPS. Present only when `fps_coverage_s > 0`. |
 | `rigsignal.summary.p99_frametime_ms` | float | 99th-percentile frametime in ms over the session. Present only when frametime samples were captured. |
 | `rigsignal.summary.peak_gpu_temp_c` | float | Peak GPU temperature observed during the session. Present only when GPU temperature data was available. |
 | `rigsignal.summary.peak_cpu_temp_c` | float | Peak CPU temperature observed during the session. Present only when CPU temperature data was available. |
@@ -227,23 +227,54 @@ Fields are under `rigsignal.fps.*` (not `rigsignal.frame.*`) to match the Linux 
 | Field | Type | Unit | Description |
 |-------|------|------|-------------|
 | `rigsignal.session.capture_source` | keyword | — | `mangohud`, `gamescope`, or `presentmon`. |
-| `rigsignal.fps.current` | integer | fps | FPS of the most recent frame sample in the tick window. Always present. |
-| `rigsignal.fps.avg_1s` | float | fps | Mean FPS over the tick interval. Always present. |
-| `rigsignal.fps.low_1pct` | integer | fps | 1% low FPS (sorted-ascending percentile over the tick window). Always present. |
-| `rigsignal.fps.low_01pct` | integer | fps | 0.1% low FPS. Always present. |
+| `rigsignal.fps.current` | integer | fps | FPS of the most recent frame sample in the tick window. With MangoHud and PresentMon a freeze is left out. Absent in a tick with nothing but a freeze. |
+| `rigsignal.fps.avg_1s` | float | fps | Average FPS of the tick: its frames divided by the time they took, without freezes (see below). Absent in a tick with nothing but a freeze. |
+| `rigsignal.fps.low_1pct` | integer | fps | 1% low FPS (sorted-ascending percentile over the tick window; with PresentMon over the last 120 frames, freezes left out). Absent in a tick with nothing but a freeze. |
+| `rigsignal.fps.low_01pct` | integer | fps | 0.1% low FPS, over the same frames as the 1% low. Absent in a tick with nothing but a freeze. |
 | `rigsignal.fps.frametime_ms` | float | ms | Mean frame time. Present only when frametime data is available for the tick. **Gamescope path only:** this value is a sample-derived approximation computed as `1000 / fps` for each sample, not a per-frame measurement — it is coarser than the MangoHud and PresentMon paths, which read frametimes directly. |
 | `rigsignal.fps.frametime_variance` | float | ms² | Frame time variance. Present only on the MangoHud (Linux) and PresentMon (Windows) paths — **not emitted on the Gamescope stats-pipe path**, which does not compute variance. |
-| `rigsignal.fps.stutter_count` | integer | — | On MangoHud, count eligible timings strictly greater than twice the mean of all eligible timings in the tick, including long samples in both the mean and the comparison. PresentMon retains its twice-tick-mean definition. On these two paths zero is also emitted when timing is unavailable. **Not emitted on the Gamescope path**, whose reports show no single frame. |
-| `rigsignal.fps.frametime_sample_count` | long | samples | Number of eligible MangoHud timing samples parsed this tick, including samples above the cutoff. Present when at least one qualifies. |
+| `rigsignal.fps.stutter_count` | integer | — | On MangoHud, count eligible timings strictly greater than twice the mean of all eligible timings in the tick, including long samples in both the mean and the comparison. PresentMon retains its twice-tick-mean definition. A freeze is in neither. On these two paths zero is also emitted when timing is unavailable. Absent in a tick with nothing but a freeze. **Not emitted on the Gamescope path**, whose reports show no single frame. |
+| `rigsignal.fps.frametime_sample_count` | long | samples | Number of eligible timing samples parsed this tick, including samples above the cutoff and freezes. Present when at least one qualifies. With PresentMon only if the average goes by frames and time. |
 | `rigsignal.fps.frametime_cutoff_ms` | double | ms | Cutoff applied to these samples (currently 200 ms). Present with the sample count. |
-| `rigsignal.fps.frametime_over_cutoff_count` | long | samples | Count of eligible samples strictly above the cutoff. Present with the sample count, including zero. |
+| `rigsignal.fps.frametime_over_cutoff_count` | long | samples | Count of eligible samples strictly above the cutoff, freezes too. Present with the sample count, including zero. A PresentMon tick that is read the old way counts only the freezes that fit the clock, and has the field only if there is one. If the swap chain changes or isn't named (see below), it counts none. |
 | `rigsignal.fps.frametime_over_cutoff_max_ms` | double | ms | Longest eligible sample strictly above the cutoff. Present when the over-cutoff count is positive. |
 
+**What the average means.** From agent 0.5.0 on, `avg_1s` with MangoHud and
+PresentMon is the number of frames divided by the time these frames took, if the timing
+check below accepts the tick. Nine frames of 12 ms and one of 60 ms are 59.5 FPS.
+Through 0.4.0 it was 76.7 on Linux, the mean of the FPS of the single frames. On
+Windows it was the average of the last 120 frames.
+
+**Freezes stand in a place of their own.** A frame that took more than one second is a
+freeze. It is in no average, no low, no stutter count and no mean frame time. If it fits
+the log's clock, it is counted in `frametime_over_cutoff_count`, and its length can be
+read in `frametime_over_cutoff_max_ms`. A frame of exactly one second still counts as
+play. No table in the dashboards shows these two fields yet.
+
+**When a tick is read the old way.** The new average needs a row for every frame. So the
+timing check compares the frame times with the clock in the log, MangoHud's `elapsed` or
+PresentMon's `TimeInMs`. If the timing check rejects a tick, the average is worked out
+as in 0.4.0, but without freezes. So it is if the log has no such column, or if the
+first rows found in a log span more than ten seconds. The tick then counts as one
+second, and nothing in the record says so. Missing rows or a `log_interval` that you set
+for MangoHud can make the check reject a tick, but some gaps pass it. One very short
+frame that is missing isn't noticed. On Windows a tick is also read the old way if its
+rows and the row before them, if there is one, don't all name the same swap chain
+(`SwapChainAddress`). Then no freeze is counted.
+
+**A freeze can be missing** if it is the first thing in a log, if it never ends, or if its
+row doesn't fit the clock. None is counted either in first rows that span more than ten
+seconds, or on Windows in a tick with more than one swap chain.
+
+**Old and new evenings can't be compared fairly.** Old figures stay as they are.
+`rigsignal.session.agent_version` tells the release series, not how a single tick was
+read.
+
 An eligible MangoHud timing sample has finite FPS of at least 1 and a finite,
-positive frametime. The logger can sample periodically, so a recorded row may
-represent only part of the interval being observed. Missing rows, sub-1-FPS
-rows and ticks with no eligible timings provide no over-cutoff measurement.
-Gamescope and PresentMon omit these four sample and cutoff fields.
+positive frametime of up to one second. A freeze counts whatever FPS its row has.
+Missing rows and ticks with no eligible timings provide no over-cutoff measurement.
+Gamescope omits these four sample and cutoff fields, and a freeze can still lower its
+average.
 
 Gamescope reports once per 300 frames (read in its source code): the average FPS
 since its last report, and the game in focus. A tick has a frame document only when
@@ -263,9 +294,9 @@ sessions had a `stutter_count` of 0.
 The MangoHud reader begins where the logs stand when the agent starts, and again
 when Gamescope is no longer read. Older rows give no reading. A log made later is
 read from its first row, and a log left for a newer one is read on from where it
-was left. All rows that a tick finds make one reading, which counts as one second:
-also those of a log found late, and those of an old log that is copied or saved anew
-into the folder.
+was left. All rows that a tick finds make one reading. The first rows of a log found
+late, or of an old log that is copied or saved anew into the folder, count as one
+second if they span more than ten seconds.
 
 The MangoHud reader waits for a newline across reads and flushes an unterminated
 tail once on a log switch or after 10 seconds without growth. A writer that
@@ -274,7 +305,7 @@ A zero count describes the samples parsed during that tick.
 
 MangoHud still uses timings at or below 200 ms for `frametime_ms` and
 `frametime_variance`. The revised stutter calculation includes eligible long
-samples in its mean. Through agent 0.3.5, it excluded them and used only the
+samples of up to one second in its mean. Through agent 0.3.5, it excluded them and used only the
 twice-mean rule. Segment historical stutter comparisons by collection path
 and `rigsignal.session.agent_version`.
 

@@ -54,6 +54,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
   since the one before it, no longer for one second, and has no stutter count.
   A summary's average FPS goes by that time too; in its 1% low every report still
   counts alike, however long it took.
+- The average FPS with MangoHud and PresentMon is the number of frames divided by
+  the time they took, if the timing check accepts the rows. Before, one slow frame
+  among many fast ones hardly showed on Linux, and on Windows only the last 120 frames
+  counted. Uneven play can now show a lower average on Linux for the same frames, and
+  that is the right one.
+- A frame that took more than one second is a freeze. It is not in the average, nor in
+  the lows or the stutters. It has a place of its own, if the checks described in
+  `docs/metrics-reference.md` accept it:
+  `frametime_over_cutoff_count` counts the frames over 0.2 seconds, and
+  `frametime_over_cutoff_max_ms` holds the longest one. Both are new on Windows.
+  No table in the dashboards shows these two yet.
+- The timing check compares the frame times with the clock in the log. If it rejects a
+  tick, the average is worked out as in 0.4.0, but without freezes. Missing rows or a
+  `log_interval` that you set for MangoHud can lead to that, but some gaps in a log pass
+  the check. In Gaming Mode nothing changes here, and a freeze can still lower the
+  average.
+- Evenings recorded with 0.4.0 or older can't be compared fairly with new ones. Old
+  figures stay as they are. `rigsignal.session.agent_version` tells the release series.
+  Within a new evening single seconds can still be read the old way, and nothing marks
+  them.
+- Tried with ten recorded logs of a test program and with made-up rows, not with a real
+  game. The Windows part was tried with made-up rows on Linux only, not on Windows.
 
 #### Fixed
 
